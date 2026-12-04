@@ -6,13 +6,13 @@ use bdk_shrincs_walkthrough::signer::{Policy, Refused, Signer};
 use bdk_shrincs_walkthrough::wallet::{
     build_payment, check_spend, shared_key_address, show_payment, Coin, Lock, WatchList,
 };
-use bdk_shrincs_walkthrough::{bump, pay, psbt, today};
+use bdk_shrincs_walkthrough::{bump, pay, psbt, today, with_bdk_tx, Payment};
 use bdk_wallet::bitcoin::bip32::{Xpriv, Xpub};
 use bdk_wallet::bitcoin::hashes::Hash;
 use bdk_wallet::bitcoin::secp256k1::Secp256k1;
 use bdk_wallet::bitcoin::transaction::Version;
 use bdk_wallet::bitcoin::{
-    absolute, Amount, FeeRate, Network, OutPoint, Psbt, ScriptBuf, Transaction, TxIn, TxOut, Txid,
+    absolute, Amount, FeeRate, Network, OutPoint, Psbt, ScriptBuf, Transaction, TxIn, TxOut, Txid, Weight,
 };
 use bdk_wallet::{KeychainKind, Wallet};
 
@@ -330,4 +330,34 @@ fn a_fee_bump_can_be_bumped_again() {
     assert_eq!(third.review.signature_bytes, [580, 660]);
     assert_eq!(w.signer.one_time_keys_left(&w.keys[2]), 29);
     assert!((14.95..=15.05).contains(&third.fee_rate()), "{}", third.fee_rate());
+}
+
+// ---- The same payment with bdk_tx ----
+
+#[test]
+fn bdk_tx_picks_the_coins_and_replaces_the_payment_with_no_wallet() {
+    let mut w = world(Policy::Stateful);
+    let to = w.pay_to();
+    let sats = |payment: &Payment| payment.spent.iter().map(|(coin, _)| coin.txout.value.to_sat()).collect::<Vec<_>>();
+
+    // The lowest fee wins, so the 100000-sat coin stays: its key has signed five times, and its
+    // signature would be 80 bytes bigger.
+    let first = with_bdk_tx::pay(&mut w.watch, &mut w.signer, to, PAY, rate(5)).unwrap();
+    assert_eq!(sats(&first), [60_000, 150_000]);
+    assert_eq!(first.review.signature_bytes, [548, 548]);
+
+    // The replacement spends the same coins and pays the same outputs. No `Wallet` was shown anything.
+    let bumped = with_bdk_tx::bump(&mut w.signer, &first, rate(10)).unwrap();
+    assert_eq!(sats(&bumped), sats(&first));
+    assert_eq!(bumped.review.signature_bytes, [564, 564]);
+    assert_eq!(first.tx.output[0], bumped.tx.output[0]);
+    assert_eq!(first.tx.output[1].script_pubkey, bumped.tx.output[1].script_pubkey);
+
+    // bdk_tx 0.2.0 sets each fee for 2 WU less than the real weight, in whole vbytes: it leaves out
+    // the segwit marker and flag. Both times that comes to one vbyte fewer than the payment has.
+    for (payment, sat_per_vb) in [(&first, 5), (&bumped, 10)] {
+        let priced = (payment.tx.weight() - Weight::from_wu(2)).to_vbytes_ceil();
+        assert_eq!(payment.review.fee.to_sat(), priced * sat_per_vb);
+        assert_eq!(payment.tx.vsize() as u64, priced + 1);
+    }
 }

@@ -67,7 +67,8 @@ The work mostly has to happen in this order, since each one builds on the one be
 4. [BDK](https://github.com/bitcoindevkit) needs a keychain that's a list of keys, for a fresh key per
    address (step 2), and a signature size that comes from the signer (steps 3 and 6).
    [`bdk_tx`](https://github.com/bitcoindevkit/bdk-tx) `0.2.0` already picks among coins it doesn't own,
-   given their weights. It isn't wired up here.
+   given their weights, and builds a replacement from just the old payment's weight and fee.
+   `cargo run --example bdk_tx` shows both.
 
 People who make signers have work to do too. A signer needs to tell the wallet how big its next signature
 will be, and it needs a way to check that a change output is its own, since there's no xpub to check it

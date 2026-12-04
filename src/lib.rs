@@ -10,11 +10,15 @@
 //! * [`psbt`]: what travels between wallet and signer
 //!
 //! `main.rs` walks through all of it.
+//!
+//! [`with_bdk_tx`] builds the payment and its fee bump once more, with `bdk_tx` and no `Wallet`.
+//! `examples/bdk_tx.rs` runs it.
 
 pub mod psbt;
 pub mod signer;
 pub mod today;
 pub mod wallet;
+pub mod with_bdk_tx;
 
 use bdk_wallet::bitcoin::{Amount, FeeRate, Psbt, ScriptBuf, Transaction, TxOut};
 use bdk_wallet::Wallet;

@@ -10,6 +10,8 @@ description = "DEMOWARE: a BDK wallet receives and spends SHRINCS coins, showing
 [dependencies]
 # Pinned exactly: the walkthrough prints what this release answers.
 bdk_wallet = "=3.2.1"
+# The release bdk_wallet 3.2.1 itself uses, behind its unstable `bdk-tx` feature.
+bdk_tx = "=0.2.0"
 shrincs = { path = "shrincs" }
 
 [workspace]

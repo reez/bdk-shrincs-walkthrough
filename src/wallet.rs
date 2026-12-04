@@ -274,9 +274,9 @@ pub fn build_fee_bump(
 }
 
 /// Inputs signal that the payment may be replaced with a higher fee (BIP-125).
-const REPLACEABLE: Sequence = Sequence::ENABLE_RBF_NO_LOCKTIME;
+pub(crate) const REPLACEABLE: Sequence = Sequence::ENABLE_RBF_NO_LOCKTIME;
 
-fn psbt_input(coin: &Coin) -> psbt::Input {
+pub(crate) fn psbt_input(coin: &Coin) -> psbt::Input {
     let mut input = psbt::Input { witness_utxo: Some(coin.txout.clone()), ..Default::default() };
     input.tap_scripts.insert(coin.lock.control_block.clone(), (coin.lock.leaf_script.clone(), leaf_version()));
     input
