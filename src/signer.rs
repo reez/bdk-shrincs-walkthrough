@@ -1,0 +1,143 @@
+//! The signer: a pretend device. It holds the secret keys and their counters and knows nothing
+//! about Bitcoin. A wallet can ask it four things:
+//!
+//! * [`Signer::new_key`]: a new public key (there is no xpub; every key comes from the signer)
+//! * [`Signer::next_signature_size`]: how large the next signature of a key will be (read-only)
+//! * [`Signer::would_sign`]: whether it would sign this hash at this size (read-only)
+//! * [`Signer::sign`]: a signature over a 32-byte hash
+
+use shrincs::hash::sha256;
+use shrincs::{shrincs_keygen, shrincs_sign, signature_size, TreeStructure};
+
+use crate::CONTEXT;
+
+/// 32 one-time signatures per key (an unbalanced tree of depth 31), as in Foundation's demo.
+const TREE: [u8; 2] = [0, 31];
+
+/// How the signer signs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Policy {
+    /// Small signatures (548 bytes and up) while one-time keys last. Needs a counter per key that
+    /// must never go backwards: fine on a device with rollback-proof storage.
+    Stateful,
+    /// Always the 5777-byte signature. Nothing to store, nothing to lose: the safe choice for a
+    /// software wallet whose database gets copied and restored.
+    StatelessOnly,
+}
+
+/// Why the signer refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused {
+    UnknownKey,
+    /// The signature would not be the size the wallet set the fee for (the counter moved since it
+    /// asked). Nothing was used up; the wallet should ask again and rebuild.
+    SizeChanged {
+        now: usize,
+    },
+}
+
+struct Key {
+    secret: [u8; 82],
+    public: [u8; 48],
+    /// The next unused one-time key. `None`: none may be used, sign statelessly.
+    next_one_time_key: Option<u64>,
+    /// Hashes already signed, so that asking twice costs nothing.
+    signed: Vec<([u8; 32], Vec<u8>)>,
+}
+
+/// A pretend signing device.
+pub struct Signer {
+    seed: [u8; 32],
+    policy: Policy,
+    tree: TreeStructure,
+    keys: Vec<Key>,
+}
+
+impl Signer {
+    pub fn new(seed: [u8; 32], policy: Policy) -> Self {
+        Signer { seed, policy, tree: TreeStructure::from_bytes(TREE).expect("valid tree"), keys: Vec::new() }
+    }
+
+    /// Makes the next key and returns its 48-byte public key. Slow (tens of milliseconds on a
+    /// laptop), and only the signer can do it. How key number `n` follows from the seed is made up
+    /// here; no standard exists yet.
+    pub fn new_key(&mut self) -> [u8; 48] {
+        let n = (self.keys.len() as u32).to_le_bytes();
+        let mut key_seed = [0u8; 48];
+        key_seed[..32].copy_from_slice(&sha256(&[&self.seed, &n, &[0]]));
+        key_seed[32..].copy_from_slice(&sha256(&[&self.seed, &n, &[1]])[..16]);
+        let (secret, public) = shrincs_keygen(&key_seed, TREE).expect("valid tree");
+        let next_one_time_key = (self.policy == Policy::Stateful).then_some(0);
+        self.keys.push(Key { secret, public, next_one_time_key, signed: Vec::new() });
+        public
+    }
+
+    pub fn has_key(&self, public: &[u8; 48]) -> bool {
+        self.keys.iter().any(|key| key.public == *public)
+    }
+
+    /// How large the next signature of this key will be. Reading this uses nothing up, so a wallet
+    /// can ask about every coin it might spend before it picks any.
+    pub fn next_signature_size(&self, public: &[u8; 48]) -> Result<usize, Refused> {
+        let key = self.keys.iter().find(|key| key.public == *public).ok_or(Refused::UnknownKey)?;
+        Ok(signature_size(self.tree, self.usable(key)))
+    }
+
+    /// How many small (stateful) signatures this key has left.
+    pub fn one_time_keys_left(&self, public: &[u8; 48]) -> u128 {
+        let key = self.keys.iter().find(|key| key.public == *public);
+        key.and_then(|key| self.usable(key)).map_or(0, |next| self.tree.stateful_capacity() - next as u128)
+    }
+
+    /// Whether [`Signer::sign`] would sign this. Uses nothing up, so every input of a transaction
+    /// can be checked before any of them is signed.
+    pub fn would_sign(&self, public: &[u8; 48], hash: &[u8; 32], expected_bytes: usize) -> Result<(), Refused> {
+        let next = self.next_signature_size(public)?;
+        let key = self.keys.iter().find(|key| key.public == *public).ok_or(Refused::UnknownKey)?;
+        // A hash signed before gets the same signature back, so that signature's size is what counts.
+        let now = key.signed.iter().find(|(signed, _)| signed == hash).map_or(next, |(_, signature)| signature.len());
+        if now == expected_bytes {
+            Ok(())
+        } else {
+            Err(Refused::SizeChanged { now })
+        }
+    }
+
+    /// Signs a 32-byte transaction hash, if the signature will be `expected_bytes` long.
+    ///
+    /// The same hash again returns the same signature and uses nothing up. A new hash uses the
+    /// next one-time key; a real device writes the new count to rollback-proof storage before it
+    /// signs.
+    pub fn sign(&mut self, public: &[u8; 48], hash: [u8; 32], expected_bytes: usize) -> Result<Vec<u8>, Refused> {
+        self.would_sign(public, &hash, expected_bytes)?;
+        let tree = self.tree;
+        let key = self.keys.iter_mut().find(|key| key.public == *public).ok_or(Refused::UnknownKey)?;
+        if let Some((_, signature)) = key.signed.iter().find(|(signed, _)| *signed == hash) {
+            return Ok(signature.clone());
+        }
+        let one_time_key = key.next_one_time_key.filter(|&next| (next as u128) < tree.stateful_capacity());
+        if let Some(used) = one_time_key {
+            key.next_one_time_key = used.checked_add(1);
+        }
+        let signature = shrincs_sign(&hash, CONTEXT, &key.secret, one_time_key, None).expect("valid key and counter");
+        key.signed.push((hash, signature.clone()));
+        Ok(signature)
+    }
+
+    /// Simulates restoring the device from its seed: the same keys, but every count of used
+    /// one-time keys is gone. From here on every signature is stateless, for keys made afterwards
+    /// too. A device restored for real would not know which key numbers it had already handed out,
+    /// so it could not safely start any counter at zero.
+    pub fn restore_from_seed(&mut self) {
+        for key in &mut self.keys {
+            key.next_one_time_key = None;
+            key.signed.clear();
+        }
+        self.policy = Policy::StatelessOnly;
+    }
+
+    /// The one-time key the next signature would use, if any.
+    fn usable(&self, key: &Key) -> Option<u64> {
+        key.next_one_time_key.filter(|&next| (next as u128) < self.tree.stateful_capacity())
+    }
+}

@@ -1,0 +1,339 @@
+//! The wallet side: everything `bdk_wallet` cannot do for a SHRINCS key yet, done by hand around
+//! it. Lock scripts, a watch list on `bdk_chain`, coin selection with per-coin signature sizes,
+//! the fee bump, and a check of the finished spend.
+//!
+//! A coin is locked the way the `0xC2` draft describes: a tapscript leaf
+//! `<0x01 || key> OP_CHECKSIG` with leaf version `0xC2`. Shortcut: the leaf sits in an ordinary
+//! P2TR output with an unspendable internal key. That is not quantum-safe. The quantum-safe output
+//! type would be P2MR (BIP-360, a published draft that the `0xC2` draft requires). Whether Bitcoin
+//! adopts either is undecided.
+
+use std::sync::Arc;
+
+use bdk_wallet::bitcoin::bip32::{ChildNumber, Xpub};
+use bdk_wallet::bitcoin::hashes::{sha256, Hash};
+use bdk_wallet::bitcoin::opcodes::all::{OP_CHECKSIG, OP_DROP};
+use bdk_wallet::bitcoin::script::Builder;
+use bdk_wallet::bitcoin::secp256k1::{rand, All, Secp256k1, XOnlyPublicKey};
+use bdk_wallet::bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
+use bdk_wallet::bitcoin::taproot::{ControlBlock, LeafVersion, TapLeafHash, TaprootBuilder};
+use bdk_wallet::bitcoin::transaction::Version;
+use bdk_wallet::bitcoin::{
+    absolute, psbt, Address, Amount, FeeRate, Network, OutPoint, Psbt, ScriptBuf, Sequence, Transaction, TxOut, Weight,
+};
+use bdk_wallet::chain::spk_txout::SpkTxOutIndex;
+use bdk_wallet::coin_selection::{CoinSelectionAlgorithm, LargestFirstCoinSelection};
+use bdk_wallet::{TxOrdering, Update, Utxo, Wallet, WeightedUtxo};
+
+use crate::CONTEXT;
+
+/// The draft's new tapscript leaf version.
+const LEAF_VERSION: u8 = 0xC2;
+/// The draft's algorithm flags: the first byte of a key in a `0xC2` leaf.
+const SHRINCS_FLAG: u8 = 0x01;
+const BIP340_FLAG: u8 = 0x02;
+/// The unspendable internal key suggested by BIP-341.
+const UNSPENDABLE: [u8; 32] = [
+    0x50, 0x92, 0x9b, 0x74, 0xc1, 0xa0, 0x49, 0x54, 0xb7, 0x8b, 0x4b, 0x60, 0x35, 0xe9, 0x7a, 0x5e, 0x07, 0x8a, 0x5a,
+    0x0f, 0x28, 0xec, 0x96, 0xd5, 0x47, 0xbf, 0xee, 0x9a, 0xce, 0x80, 0x3a, 0xc0,
+];
+
+pub(crate) fn leaf_version() -> LeafVersion {
+    LeafVersion::from_consensus(LEAF_VERSION).expect("0xC2 is a valid leaf version")
+}
+
+fn flagged<const N: usize>(flag: u8, key: &[u8]) -> [u8; N] {
+    let mut out = [flag; N];
+    out[1..].copy_from_slice(key);
+    out
+}
+
+fn p2tr(secp: &Secp256k1<All>, leaves: &[(u8, ScriptBuf)]) -> (ScriptBuf, Vec<ControlBlock>) {
+    let mut builder = TaprootBuilder::new();
+    for (depth, script) in leaves {
+        builder = builder.add_leaf_with_ver(*depth, script.clone(), leaf_version()).expect("valid tree");
+    }
+    let internal_key = XOnlyPublicKey::from_slice(&UNSPENDABLE).expect("valid key");
+    let tree = builder.finalize(secp, internal_key).expect("complete tree");
+    let blocks =
+        leaves.iter().map(|(_, script)| tree.control_block(&(script.clone(), leaf_version())).expect("in tree"));
+    (ScriptBuf::new_p2tr_tweaked(tree.output_key()), blocks.collect())
+}
+
+/// What locks a coin to one SHRINCS key, and what is revealed to spend it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lock {
+    pub key: [u8; 48],
+    pub script_pubkey: ScriptBuf,
+    pub leaf_script: ScriptBuf,
+    pub control_block: ControlBlock,
+}
+
+impl Lock {
+    /// Wallet model 1: a fresh SHRINCS key per address. rust-bitcoin builds this unchanged.
+    pub fn for_key(key: &[u8; 48]) -> Lock {
+        let leaf_script =
+            Builder::new().push_slice(flagged::<49>(SHRINCS_FLAG, key)).push_opcode(OP_CHECKSIG).into_script();
+        let (script_pubkey, mut blocks) = p2tr(&Secp256k1::new(), &[(0, leaf_script.clone())]);
+        Lock { key: *key, script_pubkey, leaf_script, control_block: blocks.remove(0) }
+    }
+
+    pub fn address(&self) -> Address {
+        Address::from_script(&self.script_pubkey, Network::Regtest).expect("a witness program")
+    }
+
+    pub(crate) fn leaf_hash(&self) -> TapLeafHash {
+        TapLeafHash::from_script(&self.leaf_script, leaf_version())
+    }
+
+    /// The weight BDK must budget for spending this coin with a signature of `signature_bytes`:
+    /// three witness items (signature, leaf script, control block), each with a length prefix.
+    pub fn satisfaction_weight(&self, signature_bytes: usize) -> Weight {
+        let item = |len: usize| len + if len < 253 { 1 } else { 3 };
+        let total = item(signature_bytes) + item(self.leaf_script.len()) + item(self.control_block.size());
+        Weight::from_wu(total as u64)
+    }
+}
+
+/// Wallet model 2, addresses only: an everyday Schnorr key derived from an xpub, plus ONE SHRINCS
+/// key shared by the whole account as a fallback, hidden behind a per-address nonce. A watch-only
+/// wallet can make these addresses by itself.
+///
+/// The shape comes from the draft "PQ-Bitcoin-Wallets" proposal linked from the `0xC2` draft. That
+/// proposal shares a STATELESS key (SLH-DSA, an emergency fallback with no counter). Sharing a
+/// stateful SHRINCS key this way is this repo's own extrapolation, and the nonce derivation is made up.
+pub fn shared_key_address(secp: &Secp256k1<All>, xpub: &Xpub, index: u32, shared_shrincs_key: &[u8; 48]) -> Address {
+    let child = xpub.derive_pub(secp, &[ChildNumber::Normal { index }]).expect("unhardened");
+    let everyday = child.public_key.x_only_public_key().0.serialize();
+    let nonce: [u8; 16] =
+        sha256::Hash::hash(&[&child.chain_code[..], &index.to_le_bytes()].concat())[..16].try_into().expect("16 bytes");
+    let schnorr_leaf =
+        Builder::new().push_slice(flagged::<33>(BIP340_FLAG, &everyday)).push_opcode(OP_CHECKSIG).into_script();
+    let fallback_leaf = Builder::new()
+        .push_slice(nonce)
+        .push_opcode(OP_DROP)
+        .push_slice(flagged::<49>(SHRINCS_FLAG, shared_shrincs_key))
+        .push_opcode(OP_CHECKSIG)
+        .into_script();
+    let (script_pubkey, _) = p2tr(secp, &[(1, schnorr_leaf), (1, fallback_leaf)]);
+    Address::from_script(&script_pubkey, Network::Regtest).expect("a witness program")
+}
+
+/// A coin locked to a SHRINCS key.
+#[derive(Clone, Debug)]
+pub struct Coin {
+    pub outpoint: OutPoint,
+    pub txout: TxOut,
+    pub lock: Lock,
+}
+
+/// The wallet's addresses as a plain list of scripts, watched by `bdk_chain`'s script index.
+/// This is the part of BDK that already works: `bdk_chain` does not care what a script means.
+#[derive(Default)]
+pub struct WatchList {
+    locks: Vec<Lock>,
+    index: SpkTxOutIndex<usize>,
+}
+
+impl WatchList {
+    /// Starts watching the address of a key the signer handed over.
+    pub fn add(&mut self, key: &[u8; 48]) -> Lock {
+        let lock = Lock::for_key(key);
+        self.index.insert_spk(self.locks.len(), lock.script_pubkey.clone());
+        self.locks.push(lock.clone());
+        lock
+    }
+
+    /// Looks at a transaction and remembers any output paying one of the watched scripts.
+    pub fn see(&mut self, tx: &Transaction) {
+        self.index.scan(tx);
+    }
+
+    /// Every watched output seen so far. Limit: nothing here tracks spends or confirmations.
+    pub fn coins(&self) -> Vec<Coin> {
+        let found = self.index.outpoints().iter().map(|(n, outpoint)| {
+            let txout = self.index.txout(*outpoint).expect("indexed").1.clone();
+            Coin { outpoint: *outpoint, txout, lock: self.locks[*n].clone() }
+        });
+        found.collect()
+    }
+
+    pub fn balance(&self) -> Amount {
+        self.coins().iter().map(|coin| coin.txout.value).sum()
+    }
+}
+
+/// Builds a payment from SHRINCS coins with BDK.
+///
+/// `candidates` pairs every spendable coin with the size its signature would have, as answered by
+/// the signer. BDK's own coin selection picks from them (it needs each coin's weight to do so),
+/// and `TxBuilder` builds the transaction with change going to `change`.
+///
+/// Two `bdk_wallet` limits show here: the wallet cannot own these coins, so they go in through
+/// the experimental `add_foreign_utxo`; and `TxBuilder` does not choose among foreign coins, so
+/// selection is a separate call.
+pub fn build_payment(
+    host: &mut Wallet,
+    candidates: &[(Coin, usize)],
+    pay_to: ScriptBuf,
+    amount: Amount,
+    change: &Lock,
+    fee_rate: FeeRate,
+) -> Result<(Psbt, Vec<(Coin, usize)>), String> {
+    let weighted = |(coin, signature_bytes): &(Coin, usize)| WeightedUtxo {
+        satisfaction_weight: coin.lock.satisfaction_weight(*signature_bytes),
+        utxo: Utxo::Foreign { outpoint: coin.outpoint, sequence: REPLACEABLE, psbt_input: Box::new(psbt_input(coin)) },
+    };
+
+    // Coin selection wants the payment plus the fee for everything that is not an input.
+    let outputs = vec![TxOut { value: amount, script_pubkey: pay_to.clone() }];
+    let no_inputs =
+        Transaction { version: Version::TWO, lock_time: absolute::LockTime::ZERO, input: vec![], output: outputs };
+    let target = amount + fee_rate.fee_wu(no_inputs.weight()).ok_or("fee overflow")?;
+    let picked = LargestFirstCoinSelection
+        .coin_select(
+            vec![],
+            candidates.iter().map(weighted).collect(),
+            fee_rate,
+            target,
+            &change.script_pubkey,
+            &mut rand::thread_rng(),
+        )
+        .map_err(|e| e.to_string())?;
+    let picked: Vec<(Coin, usize)> = picked
+        .selected
+        .iter()
+        .map(|utxo| candidates.iter().find(|(coin, _)| coin.outpoint == utxo.outpoint()).expect("a candidate").clone())
+        .collect();
+
+    let mut builder = host.build_tx();
+    for (coin, signature_bytes) in &picked {
+        let weight = coin.lock.satisfaction_weight(*signature_bytes);
+        builder
+            .add_foreign_utxo_with_sequence(coin.outpoint, psbt_input(coin), weight, REPLACEABLE)
+            .map_err(|e| e.to_string())?;
+    }
+    // Inputs and outputs stay in the order given, so the demo prints the same thing every run.
+    builder
+        .manually_selected_only()
+        .ordering(TxOrdering::Untouched)
+        .add_recipient(pay_to, amount)
+        .drain_to(change.script_pubkey.clone())
+        .fee_rate(fee_rate);
+    Ok((builder.finish().map_err(|e| e.to_string())?, picked))
+}
+
+/// Tells BDK about a payment made with coins it does not own, which it must know before it can
+/// replace that payment: what each input spent, then the payment itself. Telling it twice changes
+/// nothing. (`Wallet::apply_unconfirmed_txs` would not do: it drops a payment that touches none of
+/// the wallet's own scripts.)
+///
+/// BDK ranks conflicting payments by when it saw them. There is no mempool here, so the fee stands
+/// in for that time: a replacement pays more, so BDK ranks it above the payment it replaces.
+pub fn show_payment(host: &mut Wallet, tx: &Transaction, spent: &[(Coin, usize)]) {
+    let mut update = Update::default();
+    for (coin, _) in spent {
+        update.tx_update.txouts.insert(coin.outpoint, coin.txout.clone());
+    }
+    let paid_in: u64 = spent.iter().map(|(coin, _)| coin.txout.value.to_sat()).sum();
+    let paid_out: u64 = tx.output.iter().map(|txout| txout.value.to_sat()).sum();
+    update.tx_update.txs.push(Arc::new(tx.clone()));
+    update.tx_update.seen_ats.insert((tx.compute_txid(), paid_in.saturating_sub(paid_out)));
+    host.apply_update(update).expect("an update without chain data always applies");
+}
+
+/// Rebuilds `tx` at a higher fee rate with BDK's `build_fee_bump`. BDK must have been shown the
+/// payment ([`show_payment`]), and is told again which output is change: it cannot know.
+///
+/// Left alone (`resized` empty), BDK sets the fee for the signatures it is replacing and returns
+/// the inputs without their leaf scripts. `resized` pairs each coin, in the order `tx` spends
+/// them, with the size its NEXT signature will have, as answered by the signer. Each coin is then
+/// handed to BDK once more with that weight and its leaf script, replacing what BDK worked out.
+pub fn build_fee_bump(
+    host: &mut Wallet,
+    tx: &Transaction,
+    resized: &[(Coin, usize)],
+    change: &Lock,
+    fee_rate: FeeRate,
+) -> Result<Psbt, String> {
+    let payments = tx.output.iter().filter(|txout| txout.script_pubkey != change.script_pubkey);
+    let payments = payments.map(|txout| (txout.script_pubkey.clone(), txout.value)).collect();
+    let mut builder = host.build_fee_bump(tx.compute_txid()).map_err(|e| e.to_string())?;
+    for (coin, signature_bytes) in resized {
+        let weight = coin.lock.satisfaction_weight(*signature_bytes);
+        builder
+            .add_foreign_utxo_with_sequence(coin.outpoint, psbt_input(coin), weight, REPLACEABLE)
+            .map_err(|e| e.to_string())?;
+    }
+    builder
+        .ordering(TxOrdering::Untouched)
+        .set_recipients(payments)
+        .drain_to(change.script_pubkey.clone())
+        .fee_rate(fee_rate);
+    builder.finish().map_err(|e| e.to_string())
+}
+
+/// Inputs signal that the payment may be replaced with a higher fee (BIP-125).
+const REPLACEABLE: Sequence = Sequence::ENABLE_RBF_NO_LOCKTIME;
+
+fn psbt_input(coin: &Coin) -> psbt::Input {
+    let mut input = psbt::Input { witness_utxo: Some(coin.txout.clone()), ..Default::default() };
+    input.tap_scripts.insert(coin.lock.control_block.clone(), (coin.lock.leaf_script.clone(), leaf_version()));
+    input
+}
+
+/// The 32 bytes a SHRINCS signature covers for one input: the BIP-341/342 script-path signature
+/// hash with the `0xC2` leaf, default sighash only. That the hash is unchanged is an assumption:
+/// the draft says `0xC2` is BIP-342 except where it says otherwise, and its "Single Signature
+/// Pattern" and "Execution" sections are still empty.
+pub fn hash_to_sign(
+    tx: &Transaction,
+    input: usize,
+    prevouts: &[TxOut],
+    leaf_hash: TapLeafHash,
+) -> Result<[u8; 32], String> {
+    SighashCache::new(tx)
+        .taproot_script_spend_signature_hash(input, &Prevouts::All(prevouts), leaf_hash, TapSighashType::Default)
+        .map(|hash| hash.to_byte_array())
+        .map_err(|e| e.to_string())
+}
+
+/// Checks every input of a finished spend the way a node following the drafts would: the output
+/// commits to the leaf, the leaf is `<0x01 || key> OP_CHECKSIG` under `0xC2`, and the SHRINCS
+/// signature is valid for this transaction.
+///
+/// No Bitcoin node knows these rules. This is the demo's own check.
+pub fn check_spend(tx: &Transaction, prevouts: &[TxOut]) -> Result<(), String> {
+    if prevouts.len() != tx.input.len() {
+        return Err("one previous output per input is needed".into());
+    }
+    let secp = Secp256k1::new();
+    for (index, prevout) in prevouts.iter().enumerate() {
+        let witness: Vec<&[u8]> = tx.input[index].witness.iter().collect();
+        let [signature, leaf_script, control_block] = witness[..] else {
+            return Err("the witness must be: signature, leaf script, control block".into());
+        };
+        if !prevout.script_pubkey.is_p2tr() {
+            return Err("not a P2TR output".into());
+        }
+        let output_key =
+            XOnlyPublicKey::from_slice(&prevout.script_pubkey.as_bytes()[2..]).map_err(|e| e.to_string())?;
+        let control_block = ControlBlock::decode(control_block).map_err(|e| e.to_string())?;
+        if control_block.leaf_version != leaf_version() {
+            return Err("the leaf version is not 0xC2".into());
+        }
+        let leaf_script = ScriptBuf::from_bytes(leaf_script.to_vec());
+        if !control_block.verify_taproot_commitment(&secp, output_key, &leaf_script) {
+            return Err("the output does not commit to this leaf".into());
+        }
+        let script = leaf_script.as_bytes();
+        if script.len() != 51 || script[0] != 49 || script[1] != SHRINCS_FLAG || script[50] != OP_CHECKSIG.to_u8() {
+            return Err("the leaf is not <0x01 || key> OP_CHECKSIG".into());
+        }
+        let hash = hash_to_sign(tx, index, prevouts, TapLeafHash::from_script(&leaf_script, leaf_version()))?;
+        if !shrincs::shrincs_verify(&hash, signature, CONTEXT, &script[2..50]) {
+            return Err(format!("the SHRINCS signature of input {index} is not valid for this transaction"));
+        }
+    }
+    Ok(())
+}

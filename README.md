@@ -1,0 +1,102 @@
+# bdk-shrincs-walkthrough
+
+**Demo only. Not for real funds.**
+
+A small experiment to see what works and what breaks when a BDK wallet receives, spends and fee-bumps
+coins locked to [SHRINCS](https://github.com/SHRINCS/shrincs-bip) keys (hash-based, post-quantum) held by a
+signer, not by the wallet. It uses `bdk_wallet 3.2.1` as released.
+
+(It isn't a design proposal, it's something concrete for me to look at BDK, rust-miniscript, rust-bitcoin
+and signers: where things play nice, where they don't, and what needs to change where.)
+
+```bash
+cargo run
+cargo test --workspace
+```
+
+Needs Rust 1.85 or newer. The tests in [tests/flow.rs](tests/flow.rs) check the errors and signature
+sizes that `cargo run` prints.
+
+## What works
+
+- [`rust-bitcoin`](https://github.com/rust-bitcoin/rust-bitcoin) builds the `0xC2` leaf script, the control
+  block, the P2TR address and the signature hash with no changes.
+- [`bdk_chain`](https://github.com/bitcoindevkit/bdk/tree/master/crates/chain) watches the scripts as a plain
+  list. It doesn't care what a script means.
+- [`bdk_wallet`](https://github.com/bitcoindevkit/bdk_wallet) picks coins, builds the payment and bumps its
+  fee, once it's handed each coin as a foreign UTXO and told how big its signature will be.
+
+## What doesn't work
+
+`cargo run` prints what happens at each step, then works around it.
+
+1. **Holding the key.** `tr(…,pk(<SHRINCS key>))` → `Public keys must be 64/66/130 characters`. There's no
+   xpub either, so every key comes from the signer.
+2. **Receiving.** A `Wallet` only watches scripts its descriptors derive, and there's no descriptor.
+3. **Building.** BDK sets the fee from each signature's size, which it normally reads from the descriptor.
+   With SHRINCS only the signer knows the size. It's 548 bytes the first time a key signs and about 16 more
+   each time after, if the signer has kept count. If it hasn't, or once a key here has signed 32 times, it's
+   5777 bytes (6.1× the fee in the demo).
+4. **Signing.** The PSBT taproot fields reject the key (`malformed public key`) and the signature
+   (`invalid taproot signature size`).
+5. **Finishing.** [`rust-miniscript`](https://git.rust-bitcoin.org/rust-bitcoin/rust-miniscript/)'s
+   finalizer skips any leaf that isn't version `0xC0` → `CouldNotSatisfyTr`.
+6. **Fee bumping.** `build_fee_bump` sets the fee for the old signatures. They've grown since, so the
+   signer refuses. If a signer that had lost its count signed anyway, the demo's replacement would pay a
+   lower fee rate than the payment it replaces.
+
+SHRINCS's fallback signature (the 5777-byte one) is SLH-DSA with its own parameter set, so that case runs
+here. A plain SLH-DSA key isn't tested, but it'd hit steps 1 to 5 the same way. What's specific to SHRINCS is
+that the size changes with the signer's counter (steps 3 and 6).
+
+## What needs to change where
+
+The work mostly has to happen in this order, since each one builds on the one before it.
+
+1. The specs, which are all still drafts.
+   - SHRINCS and its `0xC2` leaf version are in [`shrincs-bip`](https://github.com/SHRINCS/shrincs-bip).
+   - [BIP-360](https://github.com/bitcoin/bips/blob/master/bip-0360.mediawiki) (P2MR) is in
+     [`bips`](https://github.com/bitcoin/bips).
+   - Key derivation has a [draft on HackMD](https://hackmd.io/OMxD8JjmSJ-8q6QueWbiDg), written for
+     SLH-DSA keys.
+   - PSBT fields for these keys and signatures have no draft that I know of.
+2. [`rust-bitcoin`](https://github.com/rust-bitcoin/rust-bitcoin) needs P2MR, and types for the new PSBT
+   fields (step 4).
+3. [`rust-miniscript`](https://git.rust-bitcoin.org/rust-bitcoin/rust-miniscript/) needs these keys,
+   `0xC2` leaves and P2MR in descriptors (step 1), and a finalizer that handles them (step 5).
+4. [BDK](https://github.com/bitcoindevkit) needs a keychain that's a list of keys, for a fresh key per
+   address (step 2), and a signature size that comes from the signer (steps 3 and 6).
+   [`bdk_tx`](https://github.com/bitcoindevkit/bdk-tx) `0.2.0` already picks among coins it doesn't own,
+   given their weights. It isn't wired up here.
+
+People who make signers have work to do too. A signer needs to tell the wallet how big its next signature
+will be, and it needs a way to check that a change output is its own, since there's no xpub to check it
+against. And the wallet needs to tell the signer what size it set the fee for, so the signer can refuse
+before it uses up a one-time key.
+
+## Hacks to get the demo working
+
+- The coin is an ordinary taproot output (P2TR), because `rust-bitcoin` doesn't have
+  [BIP-360](https://github.com/bitcoin/bips/blob/master/bip-0360.mediawiki)'s P2MR yet. P2TR still has a
+  key path, so a quantum-safe coin would need P2MR. The
+  [`0xC2` draft](https://github.com/SHRINCS/shrincs-bip/blob/main/leaf-version-0xC2.mediawiki) only puts
+  these keys in taproot-style script leaves, so there's no SegWit v0 (`wpkh`/`wsh`) version.
+- The BDK wallet itself is an ordinary `wpkh` wallet. It never holds a SHRINCS coin, it's only there to
+  build the payments and to have an address to pay.
+- Since these rules are experimental and not deployed on any Bitcoin node, I check spends with my own
+  verifier and assume the [BIP-341](https://github.com/bitcoin/bips/blob/master/bip-0341.mediawiki)
+  signature hash is unchanged.
+- The signer isn't a real device, it's code in the same program, and the PSBT fields it uses to talk to
+  the wallet ([src/psbt.rs](src/psbt.rs)) and the way it makes keys are made up.
+- SHRINCS itself is a Rust port written for this demo ([shrincs/](shrincs)), pinned to
+  [spec commit `ab78e53e`](https://github.com/SHRINCS/shrincs-bip/tree/ab78e53e). It passes the reference
+  vectors and verifies the sample proofs from Foundation's
+  [shrincs-signer](https://github.com/Foundation-Devices/shrincs-signer) (commit `774ab615`).
+- A few smaller limits are noted in the code, like one coin per key in a payment, a watch list that
+  doesn't track spends or confirmations, and only the default sighash type.
+
+## License
+
+[Apache 2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option. The SHRINCS specification and
+reference code that `shrincs/` is ported from are CC0-1.0 or MIT. The two sample proofs in
+`shrincs/tests/vectors/foundation/` are Foundation's, under the MIT license kept beside them.

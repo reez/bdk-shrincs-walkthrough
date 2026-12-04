@@ -1,0 +1,14 @@
+[package]
+name = "shrincs"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.85.0"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "DEMOWARE port of the draft SHRINCS hash-based signature scheme. NOT constant-time, NOT audited, NEVER for real funds."
+
+[dependencies]
+sha2 = "0.10"
+
+[dev-dependencies]
+serde_json = "1"

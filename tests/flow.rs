@@ -1,0 +1,333 @@
+//! The claims `cargo run` prints, as tests.
+//!
+//! The `today_*` tests assert what the ordinary library calls answer with `bdk_wallet 3.2.1`.
+
+use bdk_shrincs_walkthrough::signer::{Policy, Refused, Signer};
+use bdk_shrincs_walkthrough::wallet::{
+    build_payment, check_spend, shared_key_address, show_payment, Coin, Lock, WatchList,
+};
+use bdk_shrincs_walkthrough::{bump, pay, psbt, today};
+use bdk_wallet::bitcoin::bip32::{Xpriv, Xpub};
+use bdk_wallet::bitcoin::hashes::Hash;
+use bdk_wallet::bitcoin::secp256k1::Secp256k1;
+use bdk_wallet::bitcoin::transaction::Version;
+use bdk_wallet::bitcoin::{
+    absolute, Amount, FeeRate, Network, OutPoint, Psbt, ScriptBuf, Transaction, TxIn, TxOut, Txid,
+};
+use bdk_wallet::{KeychainKind, Wallet};
+
+const EXTERNAL: &str = "wpkh(tprv8ZgxMBicQKsPdy6LMhUtFHAgpocR8GC6QmwMSFpZs7h6Eziw3SpThFfczTDh5rW2krkqffa11UpX3XkeTTB2FvzZKWXqPY54Y6Rq4AQ5R8L/84'/1'/0'/0/*)";
+const INTERNAL: &str = "wpkh(tprv8ZgxMBicQKsPdy6LMhUtFHAgpocR8GC6QmwMSFpZs7h6Eziw3SpThFfczTDh5rW2krkqffa11UpX3XkeTTB2FvzZKWXqPY54Y6Rq4AQ5R8L/84'/1'/0'/1/*)";
+const PAY: Amount = Amount::from_sat(200_000);
+
+/// Everything a test needs: an ordinary BDK wallet, a signer with three funded keys (the second
+/// has already signed five times), and the watch list that has seen the funding.
+struct World {
+    host: Wallet,
+    signer: Signer,
+    watch: WatchList,
+    keys: Vec<[u8; 48]>,
+}
+
+fn world(policy: Policy) -> World {
+    let host = Wallet::create(EXTERNAL, INTERNAL).network(Network::Regtest).create_wallet_no_persist().unwrap();
+    let mut signer = Signer::new([0x42; 32], policy);
+    let mut watch = WatchList::default();
+    let mut keys = Vec::new();
+    for (n, sats) in [60_000, 100_000, 150_000].into_iter().enumerate() {
+        let lock = watch.add(&signer.new_key());
+        let from = TxIn {
+            previous_output: OutPoint { txid: Txid::from_byte_array([n as u8; 32]), vout: 0 },
+            ..Default::default()
+        };
+        let to = TxOut { value: Amount::from_sat(sats), script_pubkey: lock.script_pubkey.clone() };
+        watch.see(&Transaction {
+            version: Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![from],
+            output: vec![to],
+        });
+        keys.push(lock.key);
+    }
+    for n in 0..5 {
+        let size = signer.next_signature_size(&keys[1]).unwrap();
+        signer.sign(&keys[1], [n; 32], size).unwrap();
+    }
+    World { host, signer, watch, keys }
+}
+
+impl World {
+    fn pay_to(&self) -> ScriptBuf {
+        self.host.peek_address(KeychainKind::External, 0).script_pubkey()
+    }
+
+    /// Every coin with the size the signer says its next signature will have.
+    fn candidates(&self) -> Vec<(Coin, usize)> {
+        let sized = |coin: Coin| (self.signer.next_signature_size(&coin.lock.key).unwrap(), coin);
+        self.watch.coins().into_iter().map(sized).map(|(size, coin)| (coin, size)).collect()
+    }
+
+    /// Builds the payment with BDK, with change going to `change`.
+    fn build(&mut self, candidates: &[(Coin, usize)], change: &Lock) -> (Psbt, Vec<(Coin, usize)>) {
+        let to = self.pay_to();
+        build_payment(&mut self.host, candidates, to, PAY, change, rate(5)).unwrap()
+    }
+}
+
+fn rate(sat_per_vb: u64) -> FeeRate {
+    FeeRate::from_sat_per_vb(sat_per_vb).unwrap()
+}
+
+// ---- 1. Hold the key ----
+
+#[test]
+fn today_bdk_wallet_cannot_be_created_with_a_shrincs_key() {
+    let key = Signer::new([1; 32], Policy::Stateful).new_key();
+    let answer = today::create_wallet(&key).unwrap_err();
+    assert!(answer.contains("Public keys must be 64/66/130 characters"), "{answer}");
+}
+
+#[test]
+fn shared_key_addresses_need_no_signer() {
+    let key = Signer::new([1; 32], Policy::Stateful).new_key();
+    let secp = Secp256k1::new();
+    let xpub = Xpub::from_priv(&secp, &Xpriv::new_master(Network::Regtest, &[7; 32]).unwrap());
+    let addresses: Vec<_> = (0..25).map(|index| shared_key_address(&secp, &xpub, index, &key)).collect();
+    let mut distinct = addresses.clone();
+    distinct.sort();
+    distinct.dedup();
+    assert_eq!(distinct.len(), 25);
+    assert_eq!(addresses[3], shared_key_address(&secp, &xpub, 3, &key));
+}
+
+// ---- 2. Receive ----
+
+#[test]
+fn bdk_chain_finds_every_coin_from_a_plain_list_of_scripts() {
+    let w = world(Policy::Stateful);
+    assert_eq!(w.watch.coins().len(), 3);
+    assert_eq!(w.watch.balance(), Amount::from_sat(310_000));
+}
+
+// ---- 3. Build the payment ----
+
+#[test]
+fn asking_for_sizes_uses_nothing_up() {
+    let w = world(Policy::Stateful);
+    let before: Vec<u128> = w.keys.iter().map(|key| w.signer.one_time_keys_left(key)).collect();
+    assert_eq!(before, [32, 27, 32]);
+    for _ in 0..10 {
+        w.candidates();
+    }
+    let after: Vec<u128> = w.keys.iter().map(|key| w.signer.one_time_keys_left(key)).collect();
+    assert_eq!(before, after);
+}
+
+#[test]
+fn asking_first_hits_the_fee_target_with_every_kind_of_signer() {
+    for (policy, restored) in [(Policy::Stateful, false), (Policy::StatelessOnly, false), (Policy::Stateful, true)] {
+        let mut w = world(policy);
+        if restored {
+            w.signer.restore_from_seed();
+        }
+        let to = w.pay_to();
+        let payment = pay(&mut w.host, &mut w.watch, &mut w.signer, to, PAY, rate(5)).unwrap();
+        assert_eq!(payment.tx.input.len(), 2, "BDK picked the two largest coins");
+        // The signatures are exactly the size the fee was set for, so the rate is on target
+        // (within rounding of the virtual size).
+        assert!((4.95..=5.05).contains(&payment.fee_rate()), "{policy:?} restored={restored}: {}", payment.fee_rate());
+    }
+}
+
+#[test]
+fn a_wallet_that_guesses_the_size_is_refused_before_anything_is_signed() {
+    let mut w = world(Policy::Stateful);
+    let guessed = w.candidates(); // sizes asked while the counters were intact
+    w.signer.restore_from_seed(); // ...and then the device is restored: every signature is now 5777 bytes
+    let change = w.watch.add(&w.signer.new_key());
+    let (unsigned, spent) = w.build(&guessed, &change);
+    let refusal = psbt::review_and_sign(&psbt::request(unsigned, &spent, &change), &mut w.signer).unwrap_err();
+    assert!(refusal.contains("SizeChanged { now: 5777 }"), "{refusal}");
+}
+
+#[test]
+fn a_refused_payment_uses_no_one_time_key_on_any_input() {
+    let mut w = world(Policy::Stateful);
+    let stale = w.candidates();
+    // Only the 100000-sat coin's counter moves after the wallet asked. It is the SECOND input.
+    let now = w.signer.next_signature_size(&w.keys[1]).unwrap();
+    w.signer.sign(&w.keys[1], [0xaa; 32], now).unwrap();
+    let change = w.watch.add(&w.signer.new_key());
+    let (unsigned, spent) = w.build(&stale, &change);
+    assert_eq!([spent[0].0.lock.key, spent[1].0.lock.key], [w.keys[2], w.keys[1]]);
+
+    let refusal = psbt::review_and_sign(&psbt::request(unsigned, &spent, &change), &mut w.signer).unwrap_err();
+    assert!(refusal.contains("SizeChanged { now: 644 }"), "{refusal}");
+    // The first input was fine, and still nothing of its key was used.
+    assert_eq!(w.signer.one_time_keys_left(&w.keys[2]), 32);
+}
+
+// ---- 4. Ask the signer ----
+
+#[test]
+fn today_psbt_taproot_fields_cannot_carry_a_shrincs_key_or_signature() {
+    let (as_key, as_signature) = today::standard_psbt_fields(&[9; 48], &[0; 548]);
+    let (as_key, as_signature) = (as_key.unwrap_err(), as_signature.unwrap_err());
+    assert!(as_key.contains("malformed public key"), "{as_key}");
+    assert!(as_signature.contains("invalid taproot signature size"), "{as_signature}");
+}
+
+#[test]
+fn the_same_hash_twice_gives_the_same_signature_and_uses_one_key() {
+    let mut w = world(Policy::Stateful);
+    let key = w.keys[0];
+    let size = w.signer.next_signature_size(&key).unwrap();
+    let first = w.signer.sign(&key, [7; 32], size).unwrap();
+    let again = w.signer.sign(&key, [7; 32], size).unwrap();
+    assert_eq!(first, again);
+    // At any other size the same hash is refused: the signature it would get back is `size` bytes.
+    assert_eq!(w.signer.sign(&key, [7; 32], size + 16), Err(Refused::SizeChanged { now: size }));
+    assert_eq!(w.signer.one_time_keys_left(&key), 31);
+}
+
+#[test]
+fn a_size_mismatch_is_refused_and_uses_nothing_up() {
+    let mut w = world(Policy::Stateful);
+    let key = w.keys[1];
+    let now = w.signer.next_signature_size(&key).unwrap();
+    assert_eq!(w.signer.sign(&key, [7; 32], now - 16), Err(Refused::SizeChanged { now }));
+    assert_eq!(w.signer.one_time_keys_left(&key), 27);
+    assert_eq!(w.signer.sign(&[0; 48], [7; 32], now), Err(Refused::UnknownKey));
+}
+
+#[test]
+fn a_key_made_after_a_restore_signs_statelessly() {
+    let mut signer = Signer::new([1; 32], Policy::Stateful);
+    signer.restore_from_seed();
+    let key = signer.new_key();
+    assert_eq!(signer.one_time_keys_left(&key), 0);
+    assert_eq!(signer.sign(&key, [7; 32], 5777).unwrap().len(), 5777);
+}
+
+#[test]
+fn the_signer_only_believes_change_that_pays_its_own_key() {
+    let mut w = world(Policy::Stateful);
+    let candidates = w.candidates();
+    let thief = Lock::for_key(&Signer::new([0x66; 32], Policy::Stateful).new_key());
+
+    // The "change" goes to somebody else's key.
+    let (unsigned, spent) = w.build(&candidates, &thief);
+    let refusal = psbt::review_and_sign(&psbt::request(unsigned.clone(), &spent, &thief), &mut w.signer).unwrap_err();
+    assert!(refusal.contains("does not pay one of this signer's keys"), "{refusal}");
+
+    // Same output, but the PSBT now names one of the signer's own keys for it.
+    let lying = Lock { key: w.keys[0], ..thief };
+    let refusal = psbt::review_and_sign(&psbt::request(unsigned, &spent, &lying), &mut w.signer).unwrap_err();
+    assert!(refusal.contains("does not pay one of this signer's keys"), "{refusal}");
+
+    // Nothing was signed either time.
+    assert_eq!(w.signer.one_time_keys_left(&w.keys[2]), 32);
+}
+
+// ---- 5. Finish ----
+
+#[test]
+fn today_miniscript_cannot_finish_the_spend_but_it_is_valid_by_hand() {
+    let mut w = world(Policy::Stateful);
+    let candidates = w.candidates();
+    let change = w.watch.add(&w.signer.new_key());
+    let (unsigned, spent) = w.build(&candidates, &change);
+    let (response, review) = psbt::review_and_sign(&psbt::request(unsigned, &spent, &change), &mut w.signer).unwrap();
+    assert_eq!(review.payments.len(), 1);
+    assert_eq!(review.payments[0].1, PAY);
+    assert!(review.change > Amount::ZERO);
+
+    let answer = today::finalize(&response).unwrap_err();
+    assert!(answer.contains("CouldNotSatisfyTr"), "{answer}");
+
+    let (tx, prevouts) = psbt::finish(&response).unwrap();
+    check_spend(&tx, &prevouts).unwrap();
+
+    // Any change to the transaction or to a signature makes it invalid.
+    let mut other_amount = tx.clone();
+    other_amount.output[0].value -= Amount::from_sat(1);
+    assert!(check_spend(&other_amount, &prevouts).is_err());
+
+    let mut witness = tx.input[1].witness.to_vec();
+    witness[0][100] ^= 1;
+    let mut bad_signature = tx.clone();
+    bad_signature.input[1].witness = witness.into();
+    assert!(check_spend(&bad_signature, &prevouts).is_err());
+
+    let mut other_coin = prevouts.clone();
+    other_coin.swap(0, 1);
+    assert!(check_spend(&tx, &other_coin).is_err());
+}
+
+// ---- 6. Fee bump ----
+
+#[test]
+fn today_a_fee_bump_priced_by_bdk_alone_is_refused_and_would_miss_its_fee_rate() {
+    let mut w = world(Policy::Stateful);
+    let to = w.pay_to();
+    let first = pay(&mut w.host, &mut w.watch, &mut w.signer, to, PAY, rate(5)).unwrap();
+
+    // BDK cannot replace a payment it has not been shown, and it cannot tell which output is change.
+    assert!(w.host.build_fee_bump(first.tx.compute_txid()).is_err());
+    show_payment(&mut w.host, &first.tx, &first.spent);
+    let mut alone = w.host.build_fee_bump(first.tx.compute_txid()).unwrap();
+    alone.fee_rate(rate(10));
+    assert!(alone.finish().unwrap_err().to_string().contains("Insufficient funds"));
+
+    // Told which output is change, it builds: at the fee for the OLD signatures, and without the
+    // leaf scripts.
+    let by_bdk = today::fee_bump(&mut w.host, &first.tx, &first.change, rate(10)).unwrap();
+    assert!(by_bdk.inputs.iter().all(|input| input.tap_scripts.is_empty()));
+    let fee_by_bdk = by_bdk.fee().unwrap().to_sat() as f64;
+    let refusal =
+        psbt::review_and_sign(&psbt::request(by_bdk, &first.spent, &first.change), &mut w.signer).unwrap_err();
+    assert!(refusal.contains("SizeChanged { now: 564 }"), "{refusal}");
+
+    // What that fee would have paid over the signatures the signer really makes next:
+    // a little under the target with the counters intact...
+    let intact = bump(&mut w.host, &mut w.signer, &first, rate(10)).unwrap();
+    assert!((9.85..9.95).contains(&(fee_by_bdk / intact.tx.vsize() as f64)));
+    // ...and less than the payment it replaces if the counters were lost.
+    w.signer.restore_from_seed();
+    let lost = bump(&mut w.host, &mut w.signer, &first, rate(10)).unwrap();
+    assert_eq!(lost.review.signature_bytes, [5777, 5777]);
+    assert!(fee_by_bdk / (lost.tx.vsize() as f64) < first.fee_rate());
+}
+
+#[test]
+fn a_fee_bump_costs_one_more_one_time_key_per_coin_and_a_larger_signature() {
+    let mut w = world(Policy::Stateful);
+    let to = w.pay_to();
+    let first = pay(&mut w.host, &mut w.watch, &mut w.signer, to, PAY, rate(5)).unwrap();
+    let bumped = bump(&mut w.host, &mut w.signer, &first, rate(10)).unwrap();
+    assert_eq!(first.review.signature_bytes, [548, 628]);
+    assert_eq!(bumped.review.signature_bytes, [564, 644]);
+    assert_eq!(w.signer.one_time_keys_left(&w.keys[2]), 30);
+    // The wallet asked again first, so the replacement is on target (within rounding).
+    assert!((9.95..=10.05).contains(&bumped.fee_rate()), "{}", bumped.fee_rate());
+    // It really is a replacement: the same coins, signaling BIP-125, the same payment, and change
+    // to the same key.
+    let coins = |tx: &Transaction| tx.input.iter().map(|input| input.previous_output).collect::<Vec<_>>();
+    assert_eq!(coins(&first.tx), coins(&bumped.tx));
+    assert!(first.tx.is_explicitly_rbf() && bumped.tx.is_explicitly_rbf());
+    assert_eq!(first.tx.output[0], bumped.tx.output[0]);
+    assert_eq!(first.tx.output[1].script_pubkey, bumped.tx.output[1].script_pubkey);
+    assert!(bumped.tx.output[1].value < first.tx.output[1].value);
+}
+
+#[test]
+fn a_fee_bump_can_be_bumped_again() {
+    let mut w = world(Policy::Stateful);
+    let to = w.pay_to();
+    let first = pay(&mut w.host, &mut w.watch, &mut w.signer, to, PAY, rate(5)).unwrap();
+    let second = bump(&mut w.host, &mut w.signer, &first, rate(10)).unwrap();
+    let third = bump(&mut w.host, &mut w.signer, &second, rate(15)).unwrap();
+    assert_eq!(third.review.signature_bytes, [580, 660]);
+    assert_eq!(w.signer.one_time_keys_left(&w.keys[2]), 29);
+    assert!((14.95..=15.05).contains(&third.fee_rate()), "{}", third.fee_rate());
+}
