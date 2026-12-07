@@ -141,9 +141,24 @@ fn asking_first_hits_the_fee_target_with_every_kind_of_signer() {
         let to = w.pay_to();
         let payment = pay(&mut w.host, &mut w.watch, &mut w.signer, to, PAY, rate(5)).unwrap();
         assert_eq!(payment.tx.input.len(), 2, "BDK picked the two largest coins");
+        // The rows of the table `cargo run` ends with.
+        let counted = policy == Policy::Stateful && !restored;
+        assert_eq!(payment.review.signature_bytes, if counted { [548, 628] } else { [5777, 5777] });
+        let vb_and_fee = (payment.tx.vsize(), payment.review.fee.to_sat());
+        assert_eq!(vb_and_fee, if counted { (506, 2528) } else { (3100, 15501) });
         // The signatures are exactly the size the fee was set for, so the rate is on target
         // (within rounding of the virtual size).
         assert!((4.95..=5.05).contains(&payment.fee_rate()), "{policy:?} restored={restored}: {}", payment.fee_rate());
+    }
+}
+
+#[test]
+fn the_builder_agrees_with_the_coin_selection_to_the_sat() {
+    // With BDK's default selection inside the builder, these two amounts came out one sat short.
+    for sats in [247_687, 306_684] {
+        let mut w = world(Policy::Stateful);
+        let to = w.pay_to();
+        pay(&mut w.host, &mut w.watch, &mut w.signer, to, Amount::from_sat(sats), rate(5)).unwrap();
     }
 }
 

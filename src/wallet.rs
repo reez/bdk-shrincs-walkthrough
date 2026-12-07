@@ -206,7 +206,8 @@ pub fn build_payment(
         .map(|utxo| candidates.iter().find(|(coin, _)| coin.outpoint == utxo.outpoint()).expect("a candidate").clone())
         .collect();
 
-    let mut builder = host.build_tx();
+    // The same algorithm that picked, so both passes round the fee the same way.
+    let mut builder = host.build_tx().coin_selection(LargestFirstCoinSelection);
     for (coin, signature_bytes) in &picked {
         let weight = coin.lock.satisfaction_weight(*signature_bytes);
         builder
