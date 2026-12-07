@@ -11,6 +11,7 @@ use crate::fors::{fors_pubkey_from_sig, fors_sign};
 use crate::hash::{h_msg_sl, prf_msg_sl, Node, PkSeed};
 use crate::params::*;
 use crate::xmss::{hypertree_sign, hypertree_verify};
+use crate::Error;
 
 /// `0x00 || len(ctx) || ctx || message`: the FIPS-205 "pure" message encoding.
 ///
@@ -60,6 +61,8 @@ fn be_uint(bytes: &[u8]) -> u64 {
 ///
 /// With `opt_rand = None` the randomizer is derived from `pk_seed` (the deterministic variant);
 /// with 16 fresh random bytes it is the hedged variant.
+///
+/// A context longer than 255 bytes is refused with [`Error::ContextTooLong`].
 pub fn slh_dsa_sign(
     message_parts: &[&[u8]],
     ctx: &[u8],
@@ -68,7 +71,10 @@ pub fn slh_dsa_sign(
     pk_seed: &PkSeed,
     sl_root: &Node,
     opt_rand: Option<&[u8; 16]>,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, Error> {
+    if ctx.len() > SHRINCS_CTX_MAX_SIZE {
+        return Err(Error::ContextTooLong);
+    }
     let contextualized_msg = contextualize(ctx, message_parts);
 
     let opt_rand = opt_rand.unwrap_or(pk_seed.as_bytes()); // deterministic mode
@@ -85,14 +91,15 @@ pub fn slh_dsa_sign(
     sig.extend_from_slice(&r);
     sig.extend_from_slice(&fors_signature);
     sig.extend_from_slice(&hypertree_signature);
-    sig
+    Ok(sig)
 }
 
 /// Verifies an SLH-DSA signature on `message` under context `ctx` against `sl_root`.
 ///
-/// Any signature length other than `SPHX_SIGNATURE_SIZE` is rejected.
+/// Any signature length other than `SPHX_SIGNATURE_SIZE` is rejected, and so is a context longer
+/// than 255 bytes.
 pub fn slh_dsa_verify(message_parts: &[&[u8]], signature: &[u8], ctx: &[u8], pk_seed: &PkSeed, sl_root: &Node) -> bool {
-    if signature.len() != SPHX_SIGNATURE_SIZE {
+    if signature.len() != SPHX_SIGNATURE_SIZE || ctx.len() > SHRINCS_CTX_MAX_SIZE {
         return false;
     }
     let contextualized_msg = contextualize(ctx, message_parts);

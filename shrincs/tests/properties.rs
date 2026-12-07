@@ -5,7 +5,9 @@
 mod common;
 
 use common::TestRng;
+use shrincs::hash::PkSeed;
 use shrincs::params::*;
+use shrincs::slh_dsa::{slh_dsa_sign, slh_dsa_verify};
 use shrincs::{
     shrincs_keygen, shrincs_sign, shrincs_verify, signature_kind, signature_size, Error, SignatureKind, TreeStructure,
 };
@@ -121,6 +123,23 @@ fn context_binding() {
     assert_eq!(shrincs_sign(MESSAGE, &long_ctx, &sk, Some(1), None).unwrap_err(), Error::ContextTooLong);
     let sig = shrincs_sign(MESSAGE, b"", &sk, Some(1), None).unwrap();
     assert!(!shrincs_verify(MESSAGE, &sig, &long_ctx, &pk));
+}
+
+/// The SLH-DSA functions are public too, and keep the same limit by themselves.
+#[test]
+fn slh_dsa_context_limit() {
+    let (sk, _) = keypair(4, [FXMSS_SHAPE_UNBALANCED, 3]);
+    let part = |from: usize| -> [u8; 16] { sk[from..from + 16].try_into().unwrap() };
+    let (sk_seed, sk_prf, pk_seed, sl_root) = (part(0), part(16), PkSeed::new(part(32)), part(48));
+    let sign = |parts: &[&[u8]], ctx: &[u8]| slh_dsa_sign(parts, ctx, &sk_seed, &sk_prf, &pk_seed, &sl_root, None);
+
+    let sig = sign(&[MESSAGE], &[0; 255]).unwrap();
+    assert!(slh_dsa_verify(&[MESSAGE], &sig, &[0; 255], &pk_seed, &sl_root));
+    assert_eq!(sign(&[MESSAGE], &[0; 256]).unwrap_err(), Error::ContextTooLong);
+    // 256 does not fit the one-byte length. Cut to 0, it would read as no context and a message
+    // that starts with 256 zero bytes, and this signature would pass.
+    let sig = sign(&[&[0; 256], MESSAGE], b"").unwrap();
+    assert!(!slh_dsa_verify(&[MESSAGE], &sig, &[0; 256], &pk_seed, &sl_root));
 }
 
 /// Hedged stateless signing: different randomness gives a different, equally valid signature.

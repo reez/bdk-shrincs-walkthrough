@@ -332,7 +332,7 @@ pub fn shrincs_sign(
     let Some(leaf) = shrincs_sf_leaf_select(structure, state_ctr) else {
         // Stateless signing path. Prepending sf_root binds the signature to the stateful keypair.
         let slh_signature =
-            slh_dsa::slh_dsa_sign(&[&sf_root, message], ctx, &sk_seed, &sk_prf, &pk_seed, &sl_root, opt_rand);
+            slh_dsa::slh_dsa_sign(&[&sf_root, message], ctx, &sk_seed, &sk_prf, &pk_seed, &sl_root, opt_rand)?;
         let mut signature = Vec::with_capacity(SHRINCS_SL_SIGNATURE_SIZE);
         signature.push(FXMSS_HEIGHT);
         signature.extend_from_slice(&slh_signature);
