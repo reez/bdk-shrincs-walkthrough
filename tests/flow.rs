@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use bdk_shrincs_walkthrough::signer::{Policy, Refused, Signer};
 use bdk_shrincs_walkthrough::wallet::{
-    build_payment, check_spend, shared_key_address, show_payment, Coin, Lock, WatchList,
+    build_fee_bump, build_payment, check_spend, shared_key_address, show_payment, Coin, Lock, WatchList,
 };
 use bdk_shrincs_walkthrough::{bump, pay, psbt, today, with_bdk_tx, Payment};
 use bdk_wallet::bitcoin::bip32::{Xpriv, Xpub};
@@ -513,6 +513,19 @@ fn a_fee_bump_never_adds_a_coin_of_the_host_wallet() {
     let refusal = bump(&mut w.host, &mut w.signer, &first, rate(20)).err().unwrap();
     assert!(refusal.contains("Insufficient funds"), "{refusal}");
     assert_eq!(w.keys_left(), left);
+}
+
+#[test]
+fn a_fee_bump_takes_no_coin_the_payment_did_not_spend() {
+    let mut w = world(Policy::Stateful);
+    let to = w.pay_to();
+    let first = pay(&mut w.host, &mut w.watch, &mut w.signer, to, PAY, rate(5)).unwrap();
+    show_payment(&mut w.host, &first.tx, &first.spent);
+    // The payment did not need the 60000-sat coin.
+    let other = w.watch.coins().into_iter().find(|coin| coin.lock.key == w.keys[0]).unwrap();
+    let with_other = [first.spent.clone(), vec![(other, 548)]].concat();
+    let refusal = build_fee_bump(&mut w.host, &first.tx, &with_other, &first.change, rate(10)).unwrap_err();
+    assert!(refusal.contains("is not a coin of the payment"), "{refusal}");
 }
 
 #[test]

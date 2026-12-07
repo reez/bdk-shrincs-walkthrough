@@ -255,9 +255,10 @@ pub fn show_payment(host: &mut Wallet, tx: &Transaction, spent: &[(Coin, usize)]
 /// them, with the size its NEXT signature will have, as answered by the signer. Each coin is then
 /// handed to BDK once more with that weight and its leaf script, replacing what BDK worked out.
 ///
-/// Limit: only the same coins (`manually_selected_only`). If they no longer cover the fee, this
-/// fails before anything is signed. Without it BDK could add one of the host wallet's own coins,
-/// which the signer cannot sign for.
+/// Limit: only the same coins. A coin in `resized` that `tx` does not spend is refused, and
+/// `manually_selected_only` keeps BDK from adding one of the host wallet's own coins, which the
+/// signer cannot sign for. If the coins no longer cover the fee, this fails before anything is
+/// signed.
 pub fn build_fee_bump(
     host: &mut Wallet,
     tx: &Transaction,
@@ -265,6 +266,10 @@ pub fn build_fee_bump(
     change: &Lock,
     fee_rate: FeeRate,
 ) -> Result<Psbt, String> {
+    let spent_by_tx = |coin: &Coin| tx.input.iter().any(|txin| txin.previous_output == coin.outpoint);
+    if let Some((coin, _)) = resized.iter().find(|(coin, _)| !spent_by_tx(coin)) {
+        return Err(format!("{} is not a coin of the payment", coin.outpoint));
+    }
     let payments = tx.output.iter().filter(|txout| txout.script_pubkey != change.script_pubkey);
     let payments = payments.map(|txout| (txout.script_pubkey.clone(), txout.value)).collect();
     let mut builder = host.build_fee_bump(tx.compute_txid()).map_err(|e| e.to_string())?;
