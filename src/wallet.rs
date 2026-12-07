@@ -5,8 +5,9 @@
 //! A coin is locked the way the `0xC2` draft describes: a tapscript leaf
 //! `<0x01 || key> OP_CHECKSIG` with leaf version `0xC2`. Shortcut: the leaf sits in an ordinary
 //! P2TR output with an unspendable internal key. That is not quantum-safe. The quantum-safe output
-//! type would be P2MR (BIP-360, a published draft that the `0xC2` draft requires). Whether Bitcoin
-//! adopts either is undecided.
+//! type would be P2MR (BIP-360, a published draft that the `0xC2` draft requires). There the leaf
+//! would have to sit at depth one or deeper, since BIP-360 0.12 makes a tree with one leaf
+//! anyone-can-spend. Whether Bitcoin adopts either is undecided.
 
 use std::sync::Arc;
 

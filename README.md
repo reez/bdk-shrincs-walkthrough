@@ -46,8 +46,9 @@ sizes that `cargo run` prints.
    lower fee rate than the payment it replaces.
 
 SHRINCS's fallback signature (the 5777-byte one) is SLH-DSA with its own parameter set, so that case runs
-here. A plain SLH-DSA key isn't tested, but it'd hit steps 1 to 5 the same way. What's specific to SHRINCS is
-that the size changes with the signer's counter (steps 3 and 6).
+here. A plain SLH-DSA key isn't tested. The `0xC2` draft has no flag for one, and about half of the 32-byte
+ones would get past step 1 as a taproot key and make a Schnorr leaf the signer has no key for. What's
+specific to SHRINCS is that the size changes with the signer's counter (steps 3 and 6).
 
 ## What needs to change where
 
@@ -63,7 +64,10 @@ The work mostly has to happen in this order, since each one builds on the one be
 2. [`rust-bitcoin`](https://github.com/rust-bitcoin/rust-bitcoin) needs P2MR, and types for the new PSBT
    fields (step 4).
 3. [`rust-miniscript`](https://git.rust-bitcoin.org/rust-bitcoin/rust-miniscript/) needs these keys,
-   `0xC2` leaves and P2MR in descriptors (step 1), and a finalizer that handles them (step 5).
+   `0xC2` leaves and P2MR in descriptors (step 1), and a finalizer that handles them (step 5). Its
+   interpreter needs the same, because [`bdk_wallet`](https://github.com/bitcoindevkit/bdk_wallet) `3.2.1`
+   runs it on unconfirmed payments that spend the wallet's own coins and drops the ones it can't verify.
+   The demo's coins aren't the wallet's, so that check doesn't run here.
 4. [BDK](https://github.com/bitcoindevkit) needs a keychain that's a list of keys, for a fresh key per
    address (step 2), and a signature size that comes from the signer (steps 3 and 6).
    [`bdk_tx`](https://github.com/bitcoindevkit/bdk-tx) `0.2.0` already picks among coins it doesn't own,

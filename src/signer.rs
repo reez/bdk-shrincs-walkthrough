@@ -1,10 +1,13 @@
-//! The signer: a pretend device. It holds the secret keys and their counters and knows nothing
-//! about Bitcoin. A wallet can ask it four things:
+//! The signer: a pretend device. This file is its key store, which holds the secret keys and their
+//! counters and knows nothing about Bitcoin. A wallet asks the device three things:
 //!
 //! * [`Signer::new_key`]: a new public key (there is no xpub; every key comes from the signer)
 //! * [`Signer::next_signature_size`]: how large the next signature of a key will be (read-only)
-//! * [`Signer::would_sign`]: whether it would sign this hash at this size (read-only)
-//! * [`Signer::sign`]: a signature over a 32-byte hash
+//! * [`crate::psbt::review_and_sign`]: a PSBT signed, once the device has checked it
+//!
+//! `review_and_sign` is the half of the device that reads Bitcoin. It checks the change and works
+//! out each hash, then calls [`Signer::would_sign`] and [`Signer::sign`]. Outside it, only the
+//! setup code and the tests call `sign` directly.
 
 use shrincs::hash::sha256;
 use shrincs::{shrincs_keygen, shrincs_sign, signature_size, TreeStructure};

@@ -26,8 +26,9 @@ pub fn create_wallet(shrincs_key: &[u8; 48]) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-/// rust-bitcoin: put the key and the signature where PSBT keeps taproot keys and signatures
-/// (`PSBT_IN_TAP_BIP32_DERIVATION` and `PSBT_IN_TAP_SCRIPT_SIG`). Returns both answers.
+/// rust-bitcoin: make the key and the signature into the types its PSBT taproot fields hold
+/// (`XOnlyPublicKey` for `PSBT_IN_TAP_BIP32_DERIVATION`, `taproot::Signature` for
+/// `PSBT_IN_TAP_SCRIPT_SIG`). Returns both answers.
 pub fn standard_psbt_fields(shrincs_key: &[u8; 48], signature: &[u8]) -> (Result<(), String>, Result<(), String>) {
     (
         XOnlyPublicKey::from_slice(shrincs_key).map(drop).map_err(|e| e.to_string()),
