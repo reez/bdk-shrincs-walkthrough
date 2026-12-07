@@ -14,9 +14,10 @@
 //! has no unhardened public derivation (no xpub) and no standard way to name a key yet, so this
 //! strawman sends the key itself: the device must already hold it, or regenerate it.
 
+use bdk_wallet::bitcoin::amount::CheckedSum;
 use bdk_wallet::bitcoin::psbt::raw::ProprietaryKey;
 use bdk_wallet::bitcoin::taproot::TapLeafHash;
-use bdk_wallet::bitcoin::{Address, Amount, Network, Psbt, Transaction, TxOut, Witness};
+use bdk_wallet::bitcoin::{Address, Amount, Network, Psbt, TapSighashType, Transaction, TxOut, Witness};
 
 use crate::signer::Signer;
 use crate::wallet::{hash_to_sign, leaf_version, Coin, Lock};
@@ -67,7 +68,9 @@ pub struct Review {
 ///
 /// All or nothing: every output and every input is checked before the first signature is made,
 /// so a request the signer refuses costs no one-time key. Limit: one input per key (two coins on
-/// one key would need two different sizes from one answer).
+/// one key would need two different sizes from one answer). An input that asks for another
+/// sighash type than the default is refused, and so is one that comes without its leaf script,
+/// since [`finish`] could not use the signature.
 pub fn review_and_sign(request: &[u8], signer: &mut Signer) -> Result<(Vec<u8>, Review), String> {
     let mut psbt = Psbt::deserialize(request).map_err(|e| e.to_string())?;
     let tx = psbt.unsigned_tx.clone();
@@ -76,6 +79,9 @@ pub fn review_and_sign(request: &[u8], signer: &mut Signer) -> Result<(Vec<u8>, 
         .iter()
         .map(|input| input.witness_utxo.clone().ok_or("an input has no previous output"))
         .collect::<Result<_, _>>()?;
+    // Both totals first, so nothing added up below can overflow.
+    let spent = prevouts.iter().map(|prevout| prevout.value).checked_sum().ok_or("the amounts overflow")?;
+    let sent = tx.output.iter().map(|txout| txout.value).checked_sum().ok_or("the amounts overflow")?;
 
     let mut review = Review { payments: vec![], change: Amount::ZERO, fee: Amount::ZERO, signature_bytes: vec![] };
     for (txout, output) in tx.output.iter().zip(&psbt.outputs) {
@@ -95,8 +101,6 @@ pub fn review_and_sign(request: &[u8], signer: &mut Signer) -> Result<(Vec<u8>, 
             }
         }
     }
-    let spent: Amount = prevouts.iter().map(|prevout| prevout.value).sum();
-    let sent: Amount = tx.output.iter().map(|txout| txout.value).sum();
     review.fee = spent.checked_sub(sent).ok_or("the outputs exceed the inputs")?;
 
     // First pass: check every input. Nothing is signed yet.
@@ -117,8 +121,16 @@ pub fn review_and_sign(request: &[u8], signer: &mut Signer) -> Result<(Vec<u8>, 
         if to_sign.iter().any(|(_, _, other, _, _)| *other == key) {
             return Err(format!("input {index} spends a second coin of the same key"));
         }
+        // The hash below is the default sighash only, so an input that asks for another type is refused.
+        if let Some(ty) = input.sighash_type.filter(|ty| *ty != TapSighashType::Default.into()) {
+            return Err(format!("input {index} asks for sighash type {ty}, not the default"));
+        }
         let hash = hash_to_sign(&tx, index, &prevouts, lock.leaf_hash())?;
         signer.would_sign(&key, &hash, expected).map_err(|refused| format!("signer refused: {refused:?}"))?;
+        // Checked last, so that BDK's own fee bump is still refused for its sizes, as step 6 prints.
+        if input.tap_scripts.get(&lock.control_block) != Some(&(lock.leaf_script, leaf_version())) {
+            return Err(format!("input {index} comes without its leaf script"));
+        }
         to_sign.push((index, asked, key, hash, expected));
     }
 

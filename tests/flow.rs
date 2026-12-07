@@ -12,6 +12,8 @@ use bdk_shrincs_walkthrough::{bump, pay, psbt, today, with_bdk_tx, Payment};
 use bdk_wallet::bitcoin::bip32::{Xpriv, Xpub};
 use bdk_wallet::bitcoin::hashes::Hash;
 use bdk_wallet::bitcoin::secp256k1::Secp256k1;
+use bdk_wallet::bitcoin::sighash::TapSighashType;
+use bdk_wallet::bitcoin::taproot::LeafVersion;
 use bdk_wallet::bitcoin::transaction::Version;
 use bdk_wallet::bitcoin::{
     absolute, Amount, BlockHash, FeeRate, Network, OutPoint, Psbt, ScriptBuf, Transaction, TxIn, TxOut, Txid, Weight,
@@ -233,6 +235,44 @@ fn a_key_made_after_a_restore_signs_statelessly() {
 }
 
 #[test]
+fn a_request_for_another_sighash_type_is_refused_before_anything_is_signed() {
+    let mut w = world(Policy::Stateful);
+    let candidates = w.candidates();
+    let change = w.watch.add(&w.signer.new_key());
+    let (mut unsigned, spent) = w.build(&candidates, &change);
+    let left = w.keys_left();
+    // Only the second input asks for it.
+    unsigned.inputs[1].sighash_type = Some(TapSighashType::SinglePlusAnyoneCanPay.into());
+    let refusal = psbt::review_and_sign(&psbt::request(unsigned.clone(), &spent, &change), &mut w.signer).unwrap_err();
+    assert!(refusal.contains("input 1 asks for sighash type SIGHASH_SINGLE|SIGHASH_ANYONECANPAY"), "{refusal}");
+    assert_eq!(w.keys_left(), left);
+    // Naming the default is the same as leaving the field out.
+    unsigned.inputs[1].sighash_type = Some(TapSighashType::Default.into());
+    psbt::review_and_sign(&psbt::request(unsigned, &spent, &change), &mut w.signer).unwrap();
+}
+
+#[test]
+fn amounts_too_large_to_add_up_are_refused() {
+    let mut w = world(Policy::Stateful);
+    let candidates = w.candidates();
+    let change = w.watch.add(&w.signer.new_key());
+    let (unsigned, spent) = w.build(&candidates, &change);
+
+    // The inputs.
+    let mut inputs = unsigned.clone();
+    inputs.inputs.iter_mut().for_each(|input| input.witness_utxo.as_mut().unwrap().value = Amount::MAX);
+    let refusal = psbt::review_and_sign(&psbt::request(inputs, &spent, &change), &mut w.signer).unwrap_err();
+    assert!(refusal.contains("the amounts overflow"), "{refusal}");
+
+    // The outputs, both paid to the change key, so that the change the signer adds up is too large as well.
+    let mut outputs = unsigned;
+    let too_much = TxOut { value: Amount::MAX, script_pubkey: change.script_pubkey.clone() };
+    outputs.unsigned_tx.output.iter_mut().for_each(|txout| *txout = too_much.clone());
+    let refusal = psbt::review_and_sign(&psbt::request(outputs, &spent, &change), &mut w.signer).unwrap_err();
+    assert!(refusal.contains("the amounts overflow"), "{refusal}");
+}
+
+#[test]
 fn the_signer_only_believes_change_that_pays_its_own_key() {
     let mut w = world(Policy::Stateful);
     let candidates = w.candidates();
@@ -307,9 +347,28 @@ fn today_a_fee_bump_priced_by_bdk_alone_is_refused_and_would_miss_its_fee_rate()
     let by_bdk = today::fee_bump(&mut w.host, &first.tx, &first.change, rate(10)).unwrap();
     assert!(by_bdk.inputs.iter().all(|input| input.tap_scripts.is_empty()));
     let fee_by_bdk = by_bdk.fee().unwrap().to_sat() as f64;
+    let left = w.keys_left();
     let refusal =
-        psbt::review_and_sign(&psbt::request(by_bdk, &first.spent, &first.change), &mut w.signer).unwrap_err();
+        psbt::review_and_sign(&psbt::request(by_bdk.clone(), &first.spent, &first.change), &mut w.signer).unwrap_err();
     assert!(refusal.contains("SizeChanged { now: 564 }"), "{refusal}");
+
+    // Each fault by itself. With the leaf scripts put back and BDK's sizes kept, it is the sizes...
+    let mut with_leaves = by_bdk.clone();
+    for (txin, input) in with_leaves.unsigned_tx.input.iter().zip(&mut with_leaves.inputs) {
+        let (coin, _) = first.spent.iter().find(|(coin, _)| coin.outpoint == txin.previous_output).unwrap();
+        let leaf = (coin.lock.leaf_script.clone(), LeafVersion::from_consensus(0xC2).unwrap());
+        input.tap_scripts.insert(coin.lock.control_block.clone(), leaf);
+    }
+    let refusal =
+        psbt::review_and_sign(&psbt::request(with_leaves, &first.spent, &first.change), &mut w.signer).unwrap_err();
+    assert!(refusal.contains("SizeChanged { now: 564 }"), "{refusal}");
+    // ...and with the sizes asked again and no leaf scripts, it is the leaf scripts.
+    let size_now = |coin: &Coin| w.signer.next_signature_size(&coin.lock.key).unwrap();
+    let resized: Vec<_> = first.spent.iter().map(|(coin, _)| (coin.clone(), size_now(coin))).collect();
+    let refusal = psbt::review_and_sign(&psbt::request(by_bdk, &resized, &first.change), &mut w.signer).unwrap_err();
+    assert!(refusal.contains("comes without its leaf script"), "{refusal}");
+    // None of the three refusals used a one-time key.
+    assert_eq!(w.keys_left(), left);
 
     // What that fee would have paid over the signatures the signer really makes next:
     // a little under the target with the counters intact...
