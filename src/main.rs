@@ -176,7 +176,11 @@ fn main() {
     line("", format!("and its leaf script, which BDK's bump leaves out: {:?} bytes", bumped.review.signature_bytes));
     line("", format!("replacement is valid: {} vB, paid {:.2} sat/vB (target 10)", bumped.tx.vsize(), bumped.fee_rate()));
     line("", format!("Had the signer signed anyway, BDK's fee would have paid {:.2} sat/vB.", fee_by_bdk as f64 / bumped.tx.vsize() as f64));
-    line("", format!("Signing again cost one more one-time key per coin ({left} -> {} left on the first).", signer.one_time_keys_left(&spent_key)));
+    let left_now = signer.one_time_keys_left(&spent_key);
+    signer.restore_from_seed();
+    let lost = bump(&mut host, &mut signer, &first, rate(10)).expect("replacement works");
+    line("", format!("Had it also lost its count, {:.2} sat/vB, less than the {:.2} of the payment it replaces.", fee_by_bdk as f64 / lost.tx.vsize() as f64, first.fee_rate()));
+    line("", format!("Signing again cost one more one-time key per coin ({left} -> {left_now} left on the first)."));
     line("fix lives in", "as step 3: the size has to come from the signer before BDK sets the fee\n");
 
     println!("SMALL SIGNATURES OR NO STATE? The same payment, three signers:");
