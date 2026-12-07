@@ -12,8 +12,8 @@ use bdk_shrincs_walkthrough::{bump, pay, psbt, today, with_bdk_tx, Payment};
 use bdk_wallet::bitcoin::bip32::{Xpriv, Xpub};
 use bdk_wallet::bitcoin::hashes::Hash;
 use bdk_wallet::bitcoin::secp256k1::Secp256k1;
-use bdk_wallet::bitcoin::sighash::TapSighashType;
-use bdk_wallet::bitcoin::taproot::LeafVersion;
+use bdk_wallet::bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
+use bdk_wallet::bitcoin::taproot::{LeafVersion, TapLeafHash};
 use bdk_wallet::bitcoin::transaction::Version;
 use bdk_wallet::bitcoin::{
     absolute, Amount, BlockHash, FeeRate, Network, OutPoint, Psbt, ScriptBuf, Transaction, TxIn, TxOut, Txid, Weight,
@@ -95,6 +95,16 @@ fn today_bdk_wallet_cannot_be_created_with_a_shrincs_key() {
     let key = Signer::new([1; 32], Policy::Stateful).new_key();
     let answer = today::create_wallet(&key).unwrap_err();
     assert!(answer.contains("Public keys must be 64/66/130 characters"), "{answer}");
+}
+
+#[test]
+fn a_lock_is_the_drafts_leaf_under_the_unspendable_key() {
+    let lock = Lock::for_key(&[7; 48]);
+    // <0x01 || key> OP_CHECKSIG: a 49-byte push of the flag and the key, then the opcode.
+    assert_eq!(lock.leaf_script.as_bytes(), [&[49, 0x01][..], &[7; 48], &[0xac]].concat());
+    assert_eq!(lock.control_block.leaf_version.to_consensus(), 0xC2);
+    let internal_key = lock.control_block.internal_key.to_string();
+    assert_eq!(internal_key, "50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0");
 }
 
 #[test]
@@ -325,6 +335,24 @@ fn today_miniscript_cannot_finish_the_spend_but_it_is_valid_by_hand() {
     let mut other_coin = prevouts.clone();
     other_coin.swap(0, 1);
     assert!(check_spend(&tx, &other_coin).is_err());
+}
+
+#[test]
+fn each_signature_covers_the_script_path_hash_under_the_bitcoin_tx_context() {
+    let mut w = world(Policy::Stateful);
+    let to = w.pay_to();
+    let payment = pay(&mut w.host, &mut w.watch, &mut w.signer, to, PAY, rate(5)).unwrap();
+    for (index, txin) in payment.tx.input.iter().enumerate() {
+        let (coin, _) = payment.spent.iter().find(|(coin, _)| coin.outpoint == txin.previous_output).unwrap();
+        // Worked out here with rust-bitcoin, not with the demo's own `hash_to_sign`.
+        let leaf = TapLeafHash::from_script(&coin.lock.leaf_script, LeafVersion::from_consensus(0xC2).unwrap());
+        let prevouts = Prevouts::All(&payment.prevouts);
+        let hash = SighashCache::new(&payment.tx)
+            .taproot_script_spend_signature_hash(index, &prevouts, leaf, TapSighashType::Default)
+            .unwrap();
+        let signature = txin.witness.nth(0).unwrap();
+        assert!(shrincs::shrincs_verify(&hash.to_byte_array(), signature, b"bitcoin-tx", &coin.lock.key));
+    }
 }
 
 // ---- 6. Fee bump ----
