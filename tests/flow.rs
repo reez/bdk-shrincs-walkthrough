@@ -13,7 +13,7 @@ use bdk_wallet::bitcoin::bip32::{Xpriv, Xpub};
 use bdk_wallet::bitcoin::hashes::Hash;
 use bdk_wallet::bitcoin::secp256k1::Secp256k1;
 use bdk_wallet::bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
-use bdk_wallet::bitcoin::taproot::{LeafVersion, TapLeafHash};
+use bdk_wallet::bitcoin::taproot::{ControlBlock, LeafVersion, TapLeafHash};
 use bdk_wallet::bitcoin::transaction::Version;
 use bdk_wallet::bitcoin::{
     absolute, Amount, BlockHash, FeeRate, Network, OutPoint, Psbt, ScriptBuf, Transaction, TxIn, TxOut, Txid, Weight,
@@ -262,6 +262,19 @@ fn a_request_for_another_sighash_type_is_refused_before_anything_is_signed() {
 }
 
 #[test]
+fn a_request_that_leaves_an_input_unnamed_is_refused_before_anything_is_signed() {
+    let mut w = world(Policy::Stateful);
+    let candidates = w.candidates();
+    let change = w.watch.add(&w.signer.new_key());
+    let (unsigned, spent) = w.build(&candidates, &change);
+    let left = w.keys_left();
+    // Only the first input names its key. `finish` could not use a signature on that one alone.
+    let refusal = psbt::review_and_sign(&psbt::request(unsigned, &spent[..1], &change), &mut w.signer).unwrap_err();
+    assert!(refusal.contains("input 1 names no key"), "{refusal}");
+    assert_eq!(w.keys_left(), left);
+}
+
+#[test]
 fn amounts_too_large_to_add_up_are_refused() {
     let mut w = world(Policy::Stateful);
     let candidates = w.candidates();
@@ -335,6 +348,50 @@ fn today_miniscript_cannot_finish_the_spend_but_it_is_valid_by_hand() {
     let mut other_coin = prevouts.clone();
     other_coin.swap(0, 1);
     assert!(check_spend(&tx, &other_coin).is_err());
+}
+
+#[test]
+fn finish_uses_the_control_block_the_signer_checked() {
+    let mut w = world(Policy::Stateful);
+    let candidates = w.candidates();
+    let change = w.watch.add(&w.signer.new_key());
+    let (mut unsigned, spent) = w.build(&candidates, &change);
+    // A second entry for the first input's leaf, under a control block that is not the coin's and
+    // sorts before it: even parity and internal key 1.
+    let leaf = unsigned.inputs[0].tap_scripts.values().next().unwrap().clone();
+    let mut other = [0; 33];
+    other[0] = 0xC2;
+    other[32] = 1;
+    let other = ControlBlock::decode(&other).unwrap();
+    unsigned.inputs[0].tap_scripts.insert(other.clone(), leaf);
+    assert_eq!(unsigned.inputs[0].tap_scripts.keys().next(), Some(&other));
+
+    let (response, _) = psbt::review_and_sign(&psbt::request(unsigned, &spent, &change), &mut w.signer).unwrap();
+    let (tx, prevouts) = psbt::finish(&response).unwrap();
+    check_spend(&tx, &prevouts).unwrap();
+}
+
+#[test]
+fn finish_refuses_a_response_without_the_signed_leaf() {
+    let mut w = world(Policy::Stateful);
+    let candidates = w.candidates();
+    let change = w.watch.add(&w.signer.new_key());
+    let (unsigned, spent) = w.build(&candidates, &change);
+    let (response, _) = psbt::review_and_sign(&psbt::request(unsigned, &spent, &change), &mut w.signer).unwrap();
+    let response = Psbt::deserialize(&response).unwrap();
+
+    // The leaf script gone from the first input.
+    let mut no_leaf = response.clone();
+    no_leaf.inputs[0].tap_scripts.clear();
+    assert_eq!(psbt::finish(&no_leaf.serialize()).unwrap_err(), "the signed leaf is not in the PSBT");
+
+    // The first input's two fields filed under another leaf hash.
+    let mut other_leaf = response;
+    for (mut field, value) in std::mem::take(&mut other_leaf.inputs[0].proprietary) {
+        *field.key.last_mut().unwrap() ^= 1;
+        other_leaf.inputs[0].proprietary.insert(field, value);
+    }
+    assert_eq!(psbt::finish(&other_leaf.serialize()).unwrap_err(), "the signed leaf is not in the PSBT");
 }
 
 #[test]

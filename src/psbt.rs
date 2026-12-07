@@ -16,7 +16,6 @@
 
 use bdk_wallet::bitcoin::amount::CheckedSum;
 use bdk_wallet::bitcoin::psbt::raw::ProprietaryKey;
-use bdk_wallet::bitcoin::taproot::TapLeafHash;
 use bdk_wallet::bitcoin::{Address, Amount, Network, Psbt, TapSighashType, Transaction, TxOut, Witness};
 
 use crate::signer::Signer;
@@ -63,14 +62,14 @@ pub struct Review {
     pub signature_bytes: Vec<usize>,
 }
 
-/// Signer: reads the request, works out what the transaction does, and signs every input that
-/// names one of its keys. Returns the PSBT with the signatures added.
+/// Signer: reads the request, works out what the transaction does, and signs every input. Each
+/// must name one of its keys. Returns the PSBT with the signatures added.
 ///
 /// All or nothing: every output and every input is checked before the first signature is made,
-/// so a request the signer refuses costs no one-time key. Limit: one input per key (two coins on
-/// one key would need two different sizes from one answer). An input that asks for another
-/// sighash type than the default is refused, and so is one that comes without its leaf script,
-/// since [`finish`] could not use the signature.
+/// so a request the signer refuses costs no one-time key. Limits: one input per key (two coins on
+/// one key would need two different sizes from one answer), and no input for another signer. An
+/// input that asks for another sighash type than the default is refused, and so is one that names
+/// no key or comes without its leaf script, since [`finish`] could not use the signatures.
 pub fn review_and_sign(request: &[u8], signer: &mut Signer) -> Result<(Vec<u8>, Review), String> {
     let mut psbt = Psbt::deserialize(request).map_err(|e| e.to_string())?;
     let tx = psbt.unsigned_tx.clone();
@@ -107,7 +106,9 @@ pub fn review_and_sign(request: &[u8], signer: &mut Signer) -> Result<(Vec<u8>, 
     let mut to_sign = Vec::new();
     for (index, input) in psbt.inputs.iter().enumerate() {
         let mut asked = input.proprietary.iter().filter(|(k, _)| k.prefix == PREFIX && k.subtype == IN_KEY_AND_SIZE);
-        let Some((asked, size)) = asked.next().map(|(k, v)| (k.key.clone(), v.clone())) else { continue };
+        let Some((asked, size)) = asked.next().map(|(k, v)| (k.key.clone(), v.clone())) else {
+            return Err(format!("input {index} names no key"));
+        };
         if input.proprietary.keys().filter(|k| k.prefix == PREFIX && k.subtype == IN_KEY_AND_SIZE).count() > 1 {
             return Err(format!("input {index} names more than one key"));
         }
@@ -145,7 +146,8 @@ pub fn review_and_sign(request: &[u8], signer: &mut Signer) -> Result<(Vec<u8>, 
 
 /// Wallet: turns the signer's answer into a finished transaction. rust-miniscript's finalizer
 /// cannot do this (it skips every leaf that is not version `0xC0`), so the witness is put together
-/// by hand: signature, leaf script, control block. Also returns the outputs being spent.
+/// by hand: signature, leaf script, control block. The leaf is looked up the way the signer
+/// checked it, so the two agree on which entry counts. Also returns the outputs being spent.
 pub fn finish(response: &[u8]) -> Result<(Transaction, Vec<TxOut>), String> {
     let mut psbt = Psbt::deserialize(response).map_err(|e| e.to_string())?;
     let mut prevouts = Vec::new();
@@ -153,12 +155,14 @@ pub fn finish(response: &[u8]) -> Result<(Transaction, Vec<TxOut>), String> {
         prevouts.push(input.witness_utxo.clone().ok_or("an input has no previous output")?);
         let signed = input.proprietary.iter().find(|(k, _)| k.prefix == PREFIX && k.subtype == IN_SIGNATURE);
         let (field, signature) = signed.ok_or("an input has no SHRINCS signature")?;
-        let signed_leaf = field.key.get(48..).ok_or("bad key in an input")?;
-        let leaf = input.tap_scripts.iter().find(|(_, (script, version))| {
-            *version == leaf_version() && signed_leaf == &TapLeafHash::from_script(script, *version)[..]
-        });
-        let (control_block, (leaf_script, _)) = leaf.ok_or("the signed leaf is not in the PSBT")?;
-        let witness = [signature.clone(), leaf_script.to_bytes(), control_block.serialize()];
+        let key: [u8; 48] = field.key.get(..48).and_then(|k| k.try_into().ok()).ok_or("bad key in an input")?;
+        // The entry the signer checked: this key's leaf under this key's control block.
+        let lock = Lock::for_key(&key);
+        let leaf = (lock.leaf_script.clone(), leaf_version());
+        if field.key[48..] != lock.leaf_hash()[..] || input.tap_scripts.get(&lock.control_block) != Some(&leaf) {
+            return Err("the signed leaf is not in the PSBT".into());
+        }
+        let witness = [signature.clone(), lock.leaf_script.to_bytes(), lock.control_block.serialize()];
         input.final_script_witness = Some(Witness::from_slice(&witness));
     }
     Ok((psbt.extract_tx_unchecked_fee_rate(), prevouts))
