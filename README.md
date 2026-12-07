@@ -55,14 +55,16 @@ specific to SHRINCS is that the size changes with the signer's counter (steps 3 
 The work mostly has to happen in this order, since each one builds on the one before it.
 
 1. The specs, which are all still drafts.
-   - SHRINCS and its `0xC2` leaf version are in [`shrincs-bip`](https://github.com/SHRINCS/shrincs-bip).
+   - SHRINCS is in [`shrincs-bip`](https://github.com/SHRINCS/shrincs-bip). The `0xC2` leaf version has moved
+     to [`CHECKSIGMUX`](https://github.com/pqc-workgroup/CHECKSIGMUX).
    - [BIP-360](https://github.com/bitcoin/bips/blob/master/bip-0360.mediawiki) (P2MR) is in
      [`bips`](https://github.com/bitcoin/bips).
    - Key derivation has a [draft on HackMD](https://hackmd.io/OMxD8JjmSJ-8q6QueWbiDg), written for
      SLH-DSA keys.
    - PSBT fields for these keys and signatures have no draft that I know of.
 2. [`rust-bitcoin`](https://github.com/rust-bitcoin/rust-bitcoin) needs P2MR, and types for the new PSBT
-   fields (step 4).
+   fields (step 4). With [`CHECKSIGMUX`](https://github.com/pqc-workgroup/CHECKSIGMUX) it also needs a
+   signature hash that takes the key's flag byte.
 3. [`rust-miniscript`](https://git.rust-bitcoin.org/rust-bitcoin/rust-miniscript/) needs these keys,
    `0xC2` leaves and P2MR in descriptors (step 1), and a finalizer that handles them (step 5). Its
    interpreter needs the same, because [`bdk_wallet`](https://github.com/bitcoindevkit/bdk_wallet) `3.2.1`
@@ -84,13 +86,15 @@ before it uses up a one-time key.
 - The coin is an ordinary taproot output (P2TR), because `rust-bitcoin` doesn't have
   [BIP-360](https://github.com/bitcoin/bips/blob/master/bip-0360.mediawiki)'s P2MR yet. P2TR still has a
   key path, so a quantum-safe coin would need P2MR. The
-  [`0xC2` draft](https://github.com/SHRINCS/shrincs-bip/blob/main/leaf-version-0xC2.mediawiki) only puts
+  [`0xC2` draft](https://github.com/SHRINCS/shrincs-bip/blob/ab78e53e/leaf-version-0xC2.mediawiki) only puts
   these keys in taproot-style script leaves, so there's no SegWit v0 (`wpkh`/`wsh`) version.
 - The BDK wallet itself is an ordinary `wpkh` wallet. It never holds a SHRINCS coin, it's only there to
   build the payments and to have an address to pay.
 - Since these rules are experimental and not deployed on any Bitcoin node, I check spends with my own
   verifier and assume the [BIP-341](https://github.com/bitcoin/bips/blob/master/bip-0341.mediawiki)
-  signature hash is unchanged.
+  signature hash is unchanged. The demo follows the `0xC2` draft as it was at `ab78e53e`. Its successor,
+  [`CHECKSIGMUX`](https://github.com/pqc-workgroup/CHECKSIGMUX), puts the key's flag byte into that hash
+  and leaves the flags to other BIPs.
 - The signer isn't a real device, it's code in the same program, and the PSBT fields it uses to talk to
   the wallet ([src/psbt.rs](src/psbt.rs)) and the way it makes keys are made up.
 - SHRINCS itself is a Rust port written for this demo ([shrincs/](shrincs)), pinned to

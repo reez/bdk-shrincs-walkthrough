@@ -8,6 +8,9 @@
 //! type would be P2MR (BIP-360, a published draft that the `0xC2` draft requires). There the leaf
 //! would have to sit at depth one or deeper, since BIP-360 0.12 makes a tree with one leaf
 //! anyone-can-spend. Whether Bitcoin adopts either is undecided.
+//!
+//! "The `0xC2` draft" in this file is the one in shrincs-bip at commit `ab78e53e`. It has since
+//! moved to CHECKSIGMUX, which leaves the flags to other BIPs and no longer requires BIP-360.
 
 use std::sync::Arc;
 
@@ -292,7 +295,8 @@ pub(crate) fn psbt_input(coin: &Coin) -> psbt::Input {
 /// The 32 bytes a SHRINCS signature covers for one input: the BIP-341/342 script-path signature
 /// hash with the `0xC2` leaf, default sighash only. That the hash is unchanged is an assumption:
 /// the draft says `0xC2` is BIP-342 except where it says otherwise, and its "Single Signature
-/// Pattern" and "Execution" sections are still empty.
+/// Pattern" and "Execution" sections are empty. CHECKSIGMUX does change it. There the hash's
+/// `key_version` byte is the key's flag, and the rust-bitcoin call below always writes zero.
 pub fn hash_to_sign(
     tx: &Transaction,
     input: usize,
