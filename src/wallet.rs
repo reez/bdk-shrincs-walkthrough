@@ -249,6 +249,10 @@ pub fn show_payment(host: &mut Wallet, tx: &Transaction, spent: &[(Coin, usize)]
 /// the inputs without their leaf scripts. `resized` pairs each coin, in the order `tx` spends
 /// them, with the size its NEXT signature will have, as answered by the signer. Each coin is then
 /// handed to BDK once more with that weight and its leaf script, replacing what BDK worked out.
+///
+/// Limit: only the same coins (`manually_selected_only`). If they no longer cover the fee, this
+/// fails before anything is signed. Without it BDK could add one of the host wallet's own coins,
+/// which the signer cannot sign for.
 pub fn build_fee_bump(
     host: &mut Wallet,
     tx: &Transaction,
@@ -266,6 +270,7 @@ pub fn build_fee_bump(
             .map_err(|e| e.to_string())?;
     }
     builder
+        .manually_selected_only()
         .ordering(TxOrdering::Untouched)
         .set_recipients(payments)
         .drain_to(change.script_pubkey.clone())

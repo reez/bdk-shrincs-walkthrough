@@ -2,6 +2,8 @@
 //!
 //! The `today_*` tests assert what the ordinary library calls answer with `bdk_wallet 3.2.1`.
 
+use std::sync::Arc;
+
 use bdk_shrincs_walkthrough::signer::{Policy, Refused, Signer};
 use bdk_shrincs_walkthrough::wallet::{
     build_payment, check_spend, shared_key_address, show_payment, Coin, Lock, WatchList,
@@ -12,9 +14,10 @@ use bdk_wallet::bitcoin::hashes::Hash;
 use bdk_wallet::bitcoin::secp256k1::Secp256k1;
 use bdk_wallet::bitcoin::transaction::Version;
 use bdk_wallet::bitcoin::{
-    absolute, Amount, FeeRate, Network, OutPoint, Psbt, ScriptBuf, Transaction, TxIn, TxOut, Txid, Weight,
+    absolute, Amount, BlockHash, FeeRate, Network, OutPoint, Psbt, ScriptBuf, Transaction, TxIn, TxOut, Txid, Weight,
 };
-use bdk_wallet::{KeychainKind, Wallet};
+use bdk_wallet::chain::{BlockId, ConfirmationBlockTime};
+use bdk_wallet::{KeychainKind, Update, Wallet};
 
 const EXTERNAL: &str = "wpkh(tprv8ZgxMBicQKsPdy6LMhUtFHAgpocR8GC6QmwMSFpZs7h6Eziw3SpThFfczTDh5rW2krkqffa11UpX3XkeTTB2FvzZKWXqPY54Y6Rq4AQ5R8L/84'/1'/0'/0/*)";
 const INTERNAL: &str = "wpkh(tprv8ZgxMBicQKsPdy6LMhUtFHAgpocR8GC6QmwMSFpZs7h6Eziw3SpThFfczTDh5rW2krkqffa11UpX3XkeTTB2FvzZKWXqPY54Y6Rq4AQ5R8L/84'/1'/0'/1/*)";
@@ -71,6 +74,11 @@ impl World {
     fn build(&mut self, candidates: &[(Coin, usize)], change: &Lock) -> (Psbt, Vec<(Coin, usize)>) {
         let to = self.pay_to();
         build_payment(&mut self.host, candidates, to, PAY, change, rate(5)).unwrap()
+    }
+
+    /// The one-time keys left on each of the three funded keys.
+    fn keys_left(&self) -> Vec<u128> {
+        self.keys.iter().map(|key| self.signer.one_time_keys_left(key)).collect()
     }
 }
 
@@ -318,6 +326,34 @@ fn a_fee_bump_costs_one_more_one_time_key_per_coin_and_a_larger_signature() {
     assert_eq!(first.tx.output[0], bumped.tx.output[0]);
     assert_eq!(first.tx.output[1].script_pubkey, bumped.tx.output[1].script_pubkey);
     assert!(bumped.tx.output[1].value < first.tx.output[1].value);
+}
+
+#[test]
+fn a_fee_bump_never_adds_a_coin_of_the_host_wallet() {
+    let mut w = world(Policy::Stateful);
+    // The host wallet has a confirmed coin of its own that BDK could reach for.
+    let block = BlockId { height: 1, hash: BlockHash::from_byte_array([9; 32]) };
+    let from =
+        TxIn { previous_output: OutPoint { txid: Txid::from_byte_array([8; 32]), vout: 0 }, ..Default::default() };
+    let to = TxOut { value: Amount::from_sat(500_000), script_pubkey: w.pay_to() };
+    let coin =
+        Transaction { version: Version::TWO, lock_time: absolute::LockTime::ZERO, input: vec![from], output: vec![to] };
+    let mut update = Update { chain: Some(w.host.latest_checkpoint().insert(block)), ..Default::default() };
+    update
+        .tx_update
+        .anchors
+        .insert((ConfirmationBlockTime { block_id: block, confirmation_time: 0 }, coin.compute_txid()));
+    update.tx_update.txs.push(Arc::new(coin));
+    w.host.apply_update(update).unwrap();
+    assert_eq!(w.host.balance().confirmed, Amount::from_sat(500_000));
+
+    let to = w.pay_to();
+    let first = pay(&mut w.host, &mut w.watch, &mut w.signer, to, Amount::from_sat(245_000), rate(5)).unwrap();
+    let left = w.keys_left();
+    // The payment's own coins cannot cover 20 sat/vB, so there is nothing to sign.
+    let refusal = bump(&mut w.host, &mut w.signer, &first, rate(20)).err().unwrap();
+    assert!(refusal.contains("Insufficient funds"), "{refusal}");
+    assert_eq!(w.keys_left(), left);
 }
 
 #[test]
