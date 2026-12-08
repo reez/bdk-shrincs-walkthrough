@@ -378,15 +378,18 @@ pub fn build_fee_bump(
 /// Here it is 1 sat/vB, which is what `bdk_tx` asks, and was Bitcoin Core's default before it went
 /// to 0.1. Both fee bumps ask this before anything is signed.
 ///
-/// Bitcoin Core asks for a higher fee rate as well, each by its virtual size. A replacement larger
-/// than `tx`, as one with stateful signatures is, can pay for its size and still not pay a higher
-/// rate. So the two rates are compared too.
+/// The demo also asks for a higher fee per virtual byte than `tx` paid. A replacement larger than
+/// `tx`, as one with stateful signatures is, can pay for its size and still not pay a higher rate.
+/// Bitcoin Core asked the same up to v30. Since v31 it compares the mempool's feerate diagram
+/// ([replacement policy]).
 ///
 /// The replacement must have `tx`'s version and lock time too. Both fee bumps tell their builder
 /// to keep what it would set again.
 ///
 /// For the size, a coin in `resized` counts at the size of its next signature. A coin left out of
 /// it counts with the witness it has in `tx`, the one BDK sets the fee for.
+///
+/// [replacement policy]: https://github.com/bitcoin/bitcoin/blob/v31.0/doc/policy/mempool-replacements.md
 pub fn check_replacement(
     replacement: &Psbt,
     tx: &Transaction,

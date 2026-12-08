@@ -1380,9 +1380,10 @@ fn a_replacement_is_held_to_the_size_it_is_signed_at() {
     }
 }
 
-/// Bitcoin Core asks one thing more of a replacement, a higher fee rate than the payment's, each by
-/// its virtual size. A replacement that is larger than its payment can pay for its own size on top
-/// and still not pay a higher rate, so [`check_replacement`] compares the two.
+/// The demo asks one thing more of a replacement, a higher fee per virtual byte than the payment
+/// paid. A replacement that is larger than its payment can pay for its own size on top and still
+/// not pay a higher rate, so [`check_replacement`] compares the two. Bitcoin Core asked the same up
+/// to v30, and since v31 it compares the mempool's feerate diagram.
 ///
 /// The replacement here is 514 vB, of a payment of 506 vB, and its fee is set by hand to 90 sat/vB.
 /// Each row is what the payment paid, and whether its replacement is refused (`None`: it is not).
