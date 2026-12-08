@@ -14,12 +14,11 @@
 //! has no unhardened public derivation (no xpub) and no standard way to name a key yet, so this
 //! strawman sends the key itself: the device must already hold it, or regenerate it.
 
-use bdk_wallet::bitcoin::amount::CheckedSum;
 use bdk_wallet::bitcoin::psbt::raw::ProprietaryKey;
 use bdk_wallet::bitcoin::{Address, Amount, Network, Psbt, TapSighashType, Transaction, TxOut, Witness};
 
 use crate::signer::Signer;
-use crate::wallet::{hash_to_sign, leaf_version, Coin, Lock};
+use crate::wallet::{check_transaction, hash_to_sign, leaf_version, Coin, Lock};
 
 const PREFIX: &[u8] = b"shrincs-demo";
 pub const IN_KEY_AND_SIZE: u8 = 0;
@@ -69,7 +68,8 @@ pub struct Review {
 /// so a request the signer refuses costs no one-time key. Limits: one input per key (two coins on
 /// one key would need two different sizes from one answer), and no input for another signer. An
 /// input that asks for another sighash type than the default is refused, and so is one that names
-/// no key or comes without its leaf script, since [`finish`] could not use the signatures.
+/// no key or comes without its leaf script, since [`finish`] could not use the signatures. So is a
+/// transaction no node would take, whatever its signatures ([`check_transaction`]).
 pub fn review_and_sign(request: &[u8], signer: &mut Signer) -> Result<(Vec<u8>, Review), String> {
     let mut psbt = Psbt::deserialize(request).map_err(|e| e.to_string())?;
     let tx = psbt.unsigned_tx.clone();
@@ -78,11 +78,10 @@ pub fn review_and_sign(request: &[u8], signer: &mut Signer) -> Result<(Vec<u8>, 
         .iter()
         .map(|input| input.witness_utxo.clone().ok_or("an input has no previous output"))
         .collect::<Result<_, _>>()?;
-    // Both totals first, so nothing added up below can overflow.
-    let spent = prevouts.iter().map(|prevout| prevout.value).checked_sum().ok_or("the amounts overflow")?;
-    let sent = tx.output.iter().map(|txout| txout.value).checked_sum().ok_or("the amounts overflow")?;
+    // This comes first, so that nothing added up below can overflow.
+    let fee = check_transaction(&tx, &prevouts)?;
 
-    let mut review = Review { payments: vec![], change: Amount::ZERO, fee: Amount::ZERO, signature_bytes: vec![] };
+    let mut review = Review { payments: vec![], change: Amount::ZERO, fee, signature_bytes: vec![] };
     for (txout, output) in tx.output.iter().zip(&psbt.outputs) {
         match output.proprietary.get(&field(OUT_KEY, vec![])) {
             // Change is only believed if the key is ours and really produces this output script.
@@ -100,7 +99,6 @@ pub fn review_and_sign(request: &[u8], signer: &mut Signer) -> Result<(Vec<u8>, 
             }
         }
     }
-    review.fee = spent.checked_sub(sent).ok_or("the outputs exceed the inputs")?;
 
     // First pass: check every input. Nothing is signed yet.
     let mut to_sign = Vec::new();

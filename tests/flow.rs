@@ -319,14 +319,14 @@ fn amounts_too_large_to_add_up_are_refused() {
     let mut inputs = unsigned.clone();
     inputs.inputs.iter_mut().for_each(|input| input.witness_utxo.as_mut().unwrap().value = Amount::MAX);
     let refusal = psbt::review_and_sign(&psbt::request(inputs, &spent, &change), &mut w.signer).unwrap_err();
-    assert!(refusal.contains("the amounts overflow"), "{refusal}");
+    assert!(refusal.contains("the previous outputs are worth more than 21 million bitcoin"), "{refusal}");
 
     // The outputs, both paid to the change key, so that the change the signer adds up is too large as well.
     let mut outputs = unsigned;
     let too_much = TxOut { value: Amount::MAX, script_pubkey: change.script_pubkey.clone() };
     outputs.unsigned_tx.output.iter_mut().for_each(|txout| *txout = too_much.clone());
     let refusal = psbt::review_and_sign(&psbt::request(outputs, &spent, &change), &mut w.signer).unwrap_err();
-    assert!(refusal.contains("the amounts overflow"), "{refusal}");
+    assert!(refusal.contains("the outputs are worth more than 21 million bitcoin"), "{refusal}");
 }
 
 #[test]
@@ -467,6 +467,11 @@ fn a_script_sig_is_dropped_by_finish_and_refused_by_the_check() {
     assert_eq!(check_spend(&tx, &prevouts).unwrap_err(), "the scriptSig is not empty");
 }
 
+/// A made-up coin.
+fn coin(n: u8) -> TxIn {
+    TxIn { previous_output: OutPoint { txid: Txid::from_byte_array([n; 32]), vout: 0 }, ..Default::default() }
+}
+
 /// A good SHRINCS signature is not enough. Each row spends one output with a signature that
 /// verifies: what is odd about the spend, what the check answers (`None`: valid), then the output,
 /// the leaf script and the control block.
@@ -511,14 +516,135 @@ fn a_good_signature_does_not_make_an_odd_spend_valid() {
         let mut tx = Transaction {
             version: Version::TWO,
             lock_time: absolute::LockTime::ZERO,
-            input: vec![TxIn::default()],
-            output: vec![],
+            input: vec![coin(1)],
+            output: prevouts.to_vec(),
         };
         let hash = hash_to_sign(&tx, 0, &prevouts, TapLeafHash::from_script(&leaf, c2)).unwrap();
         let size = signer.next_signature_size(&lock.key).unwrap();
         let signature = signer.sign(&lock.key, hash, size).unwrap();
         assert!(shrincs::shrincs_verify(&hash, &signature, b"bitcoin-tx", &lock.key), "{odd}");
         tx.input[0].witness = Witness::from_slice(&[signature, leaf.to_bytes(), control_block.serialize()]);
+        assert_eq!(check_spend(&tx, &prevouts).err().as_deref(), answer, "{odd}");
+    }
+}
+
+/// Makes the first output's script as long as it takes for the transaction to be `bytes` long
+/// without its witnesses.
+fn stretch(tx: &mut Transaction, bytes: usize) {
+    // Past 65535 bytes the script's length takes five bytes, where it took one.
+    let script = bytes - (tx.base_size() - tx.output[0].script_pubkey.len() - 1) - 5;
+    tx.output[0].script_pubkey = ScriptBuf::from_bytes(vec![0x51; script]);
+    assert_eq!(tx.base_size(), bytes);
+}
+
+/// Nor is a good signature on every input. Each row is a transaction that starts with two inputs
+/// and is signed after it is bent, so that every signature verifies: what is odd about the
+/// transaction or its previous outputs, what the check answers (`None`: valid), and the bend.
+#[test]
+fn good_signatures_do_not_make_an_odd_transaction_valid() {
+    type Bend = fn(&mut Transaction, &mut Vec<TxOut>);
+    let too_much_in = Some("the previous outputs are worth more than 21 million bitcoin");
+    let too_much_out = Some("the outputs are worth more than 21 million bitcoin");
+    let rows: [(&str, Option<&str>, Bend); 21] = [
+        ("nothing odd", None, |_, _| {}),
+        ("no inputs", Some("a transaction needs an input and an output"), |tx, prevouts| {
+            tx.input.clear();
+            prevouts.clear()
+        }),
+        // With no input there is no signature to fail, and with nothing paid out no amount to miss.
+        ("no inputs and nothing paid out", Some("a transaction needs an input and an output"), |tx, prevouts| {
+            tx.input.clear();
+            prevouts.clear();
+            tx.output[0].value = Amount::ZERO
+        }),
+        ("no outputs", Some("a transaction needs an input and an output"), |tx, _| tx.output.clear()),
+        ("one coin spent twice", Some("input 1 spends a coin that an earlier input spends"), |tx, _| {
+            tx.input[1].previous_output = tx.input[0].previous_output
+        }),
+        ("four coins, two of each key", None, |tx, prevouts| {
+            tx.input.extend([coin(3), coin(4)]);
+            prevouts.extend(prevouts.clone())
+        }),
+        (
+            "one coin spent twice, two inputs apart",
+            Some("input 3 spends a coin that an earlier input spends"),
+            |tx, prevouts| {
+                tx.input.extend([coin(3), tx.input[1].clone()]);
+                prevouts.extend(prevouts.clone())
+            },
+        ),
+        ("two coins of one transaction", None, |tx, _| {
+            tx.input[1].previous_output = OutPoint { vout: 1, ..tx.input[0].previous_output }
+        }),
+        ("the null outpoint spent", Some("input 1 spends no coin"), |tx, _| {
+            tx.input[1].previous_output = OutPoint::null()
+        }),
+        ("the null outpoint spent alone, as a coinbase does", Some("input 0 spends no coin"), |tx, prevouts| {
+            tx.input.truncate(1);
+            prevouts.truncate(1);
+            tx.input[0].previous_output = OutPoint::null();
+            tx.output[0].value = prevouts[0].value
+        }),
+        ("a coin with the null outpoint's index", None, |tx, _| tx.input[1].previous_output.vout = u32::MAX),
+        ("a coin with the null outpoint's transaction id", None, |tx, _| {
+            tx.input[1].previous_output.txid = Txid::from_byte_array([0; 32])
+        }),
+        ("previous outputs worth a sat more than 21 million bitcoin", too_much_in, |_, prevouts| {
+            prevouts[1].value = Amount::MAX_MONEY - prevouts[0].value + Amount::from_sat(1)
+        }),
+        // Past the end of a `u64` these two add up to 160,000 sats again, and the next two to 150,000.
+        ("previous outputs too large to add up", too_much_in, |_, prevouts| {
+            prevouts[0].value = Amount::from_sat(u64::MAX);
+            prevouts[1].value = Amount::from_sat(160_001)
+        }),
+        ("an output worth a sat more than 21 million bitcoin", too_much_out, |tx, _| {
+            tx.output[0].value = Amount::MAX_MONEY + Amount::from_sat(1)
+        }),
+        ("outputs too large to add up", too_much_out, |tx, _| {
+            tx.output.push(TxOut { value: Amount::from_sat(150_001), ..tx.output[0].clone() });
+            tx.output[0].value = Amount::from_sat(u64::MAX)
+        }),
+        ("all 21 million bitcoin, in and out", None, |tx, prevouts| {
+            prevouts[1].value = Amount::MAX_MONEY - prevouts[0].value;
+            tx.output[0].value = Amount::MAX_MONEY
+        }),
+        ("everything paid out, with no fee", None, |tx, prevouts| {
+            tx.output[0].value = prevouts[0].value + prevouts[1].value
+        }),
+        ("a sat more paid out than comes in", Some("the outputs exceed the inputs"), |tx, prevouts| {
+            tx.output[0].value = prevouts[0].value + prevouts[1].value + Amount::from_sat(1)
+        }),
+        ("a megabyte without its witnesses", None, |tx, _| stretch(tx, 1_000_000)),
+        (
+            "a byte over a megabyte without its witnesses",
+            Some("the transaction is over a megabyte without its witnesses"),
+            |tx, _| stretch(tx, 1_000_001),
+        ),
+    ];
+    let mut signer = Signer::new([1; 32], Policy::Stateful);
+    let locks = [Lock::for_key(&signer.new_key()), Lock::for_key(&signer.new_key())];
+    for (odd, answer, bend) in rows {
+        let coins = locks.iter().zip([60_000, 100_000]);
+        let mut prevouts: Vec<TxOut> = coins
+            .map(|(lock, sats)| TxOut { value: Amount::from_sat(sats), script_pubkey: lock.script_pubkey.clone() })
+            .collect();
+        let mut tx = Transaction {
+            version: Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![coin(1), coin(2)],
+            output: vec![TxOut { value: Amount::from_sat(150_000), script_pubkey: locks[0].script_pubkey.clone() }],
+        };
+        bend(&mut tx, &mut prevouts);
+        for index in 0..tx.input.len() {
+            let lock = locks.iter().find(|lock| lock.script_pubkey == prevouts[index].script_pubkey).unwrap();
+            let leaf = TapLeafHash::from_script(&lock.leaf_script, lock.control_block.leaf_version);
+            let hash = hash_to_sign(&tx, index, &prevouts, leaf).unwrap();
+            let size = signer.next_signature_size(&lock.key).unwrap();
+            let signature = signer.sign(&lock.key, hash, size).unwrap();
+            assert!(shrincs::shrincs_verify(&hash, &signature, b"bitcoin-tx", &lock.key), "{odd}");
+            let witness = [signature, lock.leaf_script.to_bytes(), lock.control_block.serialize()];
+            tx.input[index].witness = Witness::from_slice(&witness);
+        }
         assert_eq!(check_spend(&tx, &prevouts).err().as_deref(), answer, "{odd}");
     }
 }
@@ -858,7 +984,7 @@ type Bend = fn(&mut Psbt, &[u8; 48]);
 /// Each row is a request, why the signer refuses it (`None`: it signs), and how the request is bent.
 #[test]
 fn any_request_is_refused_at_no_cost_or_signed_into_a_valid_spend() {
-    let rows: [(&str, Option<&str>, Bend); 31] = [
+    let rows: [(&str, Option<&str>, Bend); 40] = [
         ("nothing bent", None, |_, _| {}),
         ("an input names no key", Some("input 1 names no key"), |r, _| r.inputs[1].proprietary.clear()),
         ("an input names two keys", Some("input 1 names more than one key"), |r, spare| {
@@ -909,11 +1035,36 @@ fn any_request_is_refused_at_no_cost_or_signed_into_a_valid_spend() {
         }),
         ("a witness already there", None, |r, _| r.inputs[1].final_script_witness = Some(Witness::from_slice(&[[1]]))),
         ("no previous output", Some("an input has no previous output"), |r, _| r.inputs[1].witness_utxo = None),
-        ("previous outputs too large to add up", Some("the amounts overflow"), |r, _| {
-            r.inputs.iter_mut().for_each(|input| input.witness_utxo.as_mut().unwrap().value = Amount::MAX)
+        // Past the end of a `u64` each of the next two adds up to what it did before.
+        (
+            "previous outputs too large to add up",
+            Some("the previous outputs are worth more than 21 million"),
+            |r, _| {
+                let was = r.inputs[0].witness_utxo.as_ref().unwrap().value;
+                r.inputs[0].witness_utxo.as_mut().unwrap().value = Amount::from_sat(u64::MAX);
+                r.inputs[1].witness_utxo.as_mut().unwrap().value += was + Amount::from_sat(1)
+            },
+        ),
+        ("outputs too large to add up", Some("the outputs are worth more than 21 million"), |r, _| {
+            let was = r.unsigned_tx.output[0].value;
+            r.unsigned_tx.output[0].value = Amount::from_sat(u64::MAX);
+            r.unsigned_tx.output[1].value += was + Amount::from_sat(1)
         }),
-        ("outputs too large to add up", Some("the amounts overflow"), |r, _| {
-            r.unsigned_tx.output.iter_mut().for_each(|txout| txout.value = Amount::MAX)
+        (
+            "a previous output worth 21 million bitcoin",
+            Some("the previous outputs are worth more than 21 million"),
+            |r, _| r.inputs[1].witness_utxo.as_mut().unwrap().value = Amount::MAX_MONEY,
+        ),
+        (
+            "an output worth a sat more than 21 million bitcoin",
+            Some("the outputs are worth more than 21 million"),
+            |r, _| r.unsigned_tx.output[0].value = Amount::MAX_MONEY + Amount::from_sat(1),
+        ),
+        ("all 21 million bitcoin, in and out", None, |r, _| {
+            let spent: Amount = r.inputs.iter().map(|input| input.witness_utxo.as_ref().unwrap().value).sum();
+            let sent: Amount = r.unsigned_tx.output.iter().map(|txout| txout.value).sum();
+            r.inputs[1].witness_utxo.as_mut().unwrap().value += Amount::MAX_MONEY - spent;
+            r.unsigned_tx.output[0].value += Amount::MAX_MONEY - sent;
         }),
         ("a previous output said to be worth a sat more", None, |r, _| {
             r.inputs[1].witness_utxo.as_mut().unwrap().value += Amount::from_sat(1)
@@ -921,8 +1072,31 @@ fn any_request_is_refused_at_no_cost_or_signed_into_a_valid_spend() {
         ("a previous output locked to another key", Some("input 1 is not locked to the key it names"), |r, spare| {
             r.inputs[1].witness_utxo.as_mut().unwrap().script_pubkey = Lock::for_key(spare).script_pubkey
         }),
-        ("the same coin twice", Some("input 1 spends a second coin of the same key"), |r, _| {
+        ("the same coin twice", Some("input 1 spends a coin that an earlier input spends"), |r, _| {
             (r.unsigned_tx.input[1], r.inputs[1]) = (r.unsigned_tx.input[0].clone(), r.inputs[0].clone())
+        }),
+        (
+            "one coin spent twice, as a coin of each key",
+            Some("input 1 spends a coin that an earlier input spends"),
+            |r, _| r.unsigned_tx.input[1].previous_output = r.unsigned_tx.input[0].previous_output,
+        ),
+        ("two coins of one key", Some("input 1 spends a second coin of the same key"), |r, _| {
+            let first = r.inputs[0].proprietary.keys().next().unwrap().key[..48].try_into().unwrap();
+            relock(r, &first)
+        }),
+        ("the null outpoint spent", Some("input 1 spends no coin"), |r, _| {
+            r.unsigned_tx.input[1].previous_output = OutPoint::null()
+        }),
+        ("no inputs", Some("a transaction needs an input and an output"), |r, _| {
+            r.unsigned_tx.input.clear();
+            r.inputs.clear()
+        }),
+        ("no outputs", Some("a transaction needs an input and an output"), |r, _| {
+            r.unsigned_tx.output.clear();
+            r.outputs.clear()
+        }),
+        ("a transaction over a megabyte", Some("the transaction is over a megabyte"), |r, _| {
+            r.unsigned_tx.output[0].script_pubkey = ScriptBuf::from_bytes(vec![0x51; 1_000_000])
         }),
         ("an output worth more than the inputs", Some("the outputs exceed the inputs"), |r, _| {
             r.unsigned_tx.output[0].value = Amount::from_sat(400_000)

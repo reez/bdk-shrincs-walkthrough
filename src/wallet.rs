@@ -12,8 +12,10 @@
 //! "The `0xC2` draft" in this file is the one in shrincs-bip at commit `ab78e53e`. It has since
 //! moved to CHECKSIGMUX, which leaves the flags to other BIPs and no longer requires BIP-360.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use bdk_wallet::bitcoin::amount::CheckedSum;
 use bdk_wallet::bitcoin::bip32::{ChildNumber, Xpub};
 use bdk_wallet::bitcoin::hashes::{sha256, Hash};
 use bdk_wallet::bitcoin::opcodes::all::{OP_CHECKSIG, OP_DROP};
@@ -314,15 +316,52 @@ pub fn hash_to_sign(
         .map_err(|e| e.to_string())
 }
 
-/// Checks every input of a finished spend the way a node following the drafts would: the
-/// scriptSig is empty, the output commits to the leaf, the leaf is `<0x01 || key> OP_CHECKSIG`
-/// under `0xC2`, and the SHRINCS signature is valid for this transaction.
+/// What a node checks before it runs a script, as far as a transaction and its previous outputs
+/// show. These are the checks of Bitcoin Core's `CheckTransaction` and the amounts of its
+/// `CheckTxInputs`: an input and an output, no more than a megabyte without its witnesses, no coin
+/// spent twice and none that is the null outpoint, neither side worth more than 21 million
+/// bitcoin, and no more paid out than comes in. Returns the fee.
 ///
-/// No Bitcoin node knows these rules. This is the demo's own check.
-pub fn check_spend(tx: &Transaction, prevouts: &[TxOut]) -> Result<(), String> {
+/// Whether the coins exist, and whether a lock time has passed, only a chain can tell. The weight
+/// with witnesses is not checked either.
+pub fn check_transaction(tx: &Transaction, prevouts: &[TxOut]) -> Result<Amount, String> {
+    if tx.input.is_empty() || tx.output.is_empty() {
+        return Err("a transaction needs an input and an output".into());
+    }
     if prevouts.len() != tx.input.len() {
         return Err("one previous output per input is needed".into());
     }
+    // The limit is on the transaction without its witnesses, at four weight units a byte.
+    if Weight::from_non_witness_data_size(tx.base_size() as u64) > Weight::MAX_BLOCK {
+        return Err("the transaction is over a megabyte without its witnesses".into());
+    }
+    let mut seen = BTreeSet::new();
+    for (index, txin) in tx.input.iter().enumerate() {
+        if !seen.insert(txin.previous_output) {
+            return Err(format!("input {index} spends a coin that an earlier input spends"));
+        }
+        // The null outpoint is what a coinbase names, and it is no coin.
+        if txin.previous_output.is_null() {
+            return Err(format!("input {index} spends no coin"));
+        }
+    }
+    // A sum that overflows is above the limit as well.
+    let within = |total: Option<Amount>| total.filter(|total| *total <= Amount::MAX_MONEY);
+    let spent = within(prevouts.iter().map(|prevout| prevout.value).checked_sum());
+    let sent = within(tx.output.iter().map(|txout| txout.value).checked_sum());
+    let spent = spent.ok_or("the previous outputs are worth more than 21 million bitcoin")?;
+    let sent = sent.ok_or("the outputs are worth more than 21 million bitcoin")?;
+    spent.checked_sub(sent).ok_or_else(|| "the outputs exceed the inputs".into())
+}
+
+/// Checks a finished spend the way a node following the drafts would. First the transaction as a
+/// whole ([`check_transaction`]), then every input: the scriptSig is empty, the output commits to
+/// the leaf, the leaf is `<0x01 || key> OP_CHECKSIG` under `0xC2`, and the SHRINCS signature is
+/// valid for this transaction. Returns the fee.
+///
+/// No Bitcoin node knows these rules. This is the demo's own check.
+pub fn check_spend(tx: &Transaction, prevouts: &[TxOut]) -> Result<Amount, String> {
+    let fee = check_transaction(tx, prevouts)?;
     let secp = Secp256k1::new();
     for (index, prevout) in prevouts.iter().enumerate() {
         if !tx.input[index].script_sig.is_empty() {
@@ -354,5 +393,5 @@ pub fn check_spend(tx: &Transaction, prevouts: &[TxOut]) -> Result<(), String> {
             return Err(format!("the SHRINCS signature of input {index} is not valid for this transaction"));
         }
     }
-    Ok(())
+    Ok(fee)
 }
