@@ -18,8 +18,8 @@ use bdk_wallet::bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
 use bdk_wallet::bitcoin::taproot::{ControlBlock, LeafVersion, TapLeafHash, TaprootBuilder};
 use bdk_wallet::bitcoin::transaction::Version;
 use bdk_wallet::bitcoin::{
-    absolute, Amount, BlockHash, FeeRate, Network, OutPoint, Psbt, ScriptBuf, Transaction, TxIn, TxOut, Txid, Weight,
-    Witness,
+    absolute, Amount, BlockHash, FeeRate, Network, OutPoint, Psbt, PubkeyHash, ScriptBuf, Transaction, TxIn, TxOut,
+    Txid, Weight, Witness,
 };
 use bdk_wallet::chain::{BlockId, ConfirmationBlockTime};
 use bdk_wallet::{KeychainKind, Update, Wallet};
@@ -101,10 +101,17 @@ impl World {
 
     /// Pays `amount` at 5 sat/vB, with the host wallet or `"with bdk_tx"`.
     fn pay(&mut self, way: &str, amount: Amount) -> Result<Payment, String> {
-        let to = self.pay_to();
+        self.pay_script(way, self.pay_to(), amount)
+    }
+
+    /// The same, to any script.
+    fn pay_script(&mut self, way: &str, to: ScriptBuf, amount: Amount) -> Result<Payment, String> {
         match way {
             "with bdk_tx" => with_bdk_tx::pay(&mut self.watch, &mut self.signer, to, amount, rate(5)),
-            _ => pay(&mut self.host, &mut self.watch, &mut self.signer, to, amount, rate(5)),
+            "with a wallet" | "with a wallet shown the payment before" => {
+                pay(&mut self.host, &mut self.watch, &mut self.signer, to, amount, rate(5))
+            }
+            _ => panic!("no such way: {way}"),
         }
     }
 
@@ -112,7 +119,10 @@ impl World {
     fn bump(&mut self, way: &str, payment: &Payment, fee_rate: FeeRate) -> Result<Payment, String> {
         match way {
             "with bdk_tx" => with_bdk_tx::bump(&mut self.signer, payment, fee_rate),
-            _ => bump(&mut self.host, &mut self.signer, payment, fee_rate),
+            "with a wallet" | "with a wallet shown the payment before" => {
+                bump(&mut self.host, &mut self.signer, payment, fee_rate)
+            }
+            _ => panic!("no such way: {way}"),
         }
     }
 }
@@ -1202,6 +1212,79 @@ fn bdk_tx_picks_the_coins_and_replaces_the_payment_with_no_wallet() {
     let all = with_bdk_tx::pay(&mut w.watch, &mut w.signer, to, Amount::from_sat(250_000), rate(5)).unwrap();
     assert_eq!(all.spent.len(), 3);
     assert_eq!(all.review.fee.to_sat(), (all.tx.weight() - Weight::from_wu(2)).to_vbytes_ceil() * 5);
+}
+
+/// What `bdk_wallet` refuses to build, the `bdk_tx` path refuses as well, and no one-time key is
+/// used: a payment below the dust limit, and a fee bump at a rate less than 1 sat/vB above what
+/// the payment paid. `bdk_tx 0.2.0` leaves both checks to its caller.
+///
+/// Each row is what is asked and why each of the two refuses it (`None`: both go through).
+#[test]
+fn the_bdk_tx_path_refuses_what_the_wallet_refuses() {
+    let dust = Some(["Output below the dust limit", "is below the dust limit"]);
+    let rate_too_low = Some(["Fee rate too low", "is less than 1 sat/vB above what the payment paid"]);
+    let rows = [
+        ("a P2WPKH payment a sat below its dust limit of 294 sats", dust),
+        ("a P2WPKH payment at its dust limit", None),
+        ("a P2TR payment a sat below its dust limit of 330 sats", dust),
+        ("a P2TR payment at its dust limit", None),
+        ("a P2PKH payment a sat below its dust limit of 546 sats", dust),
+        ("a P2PKH payment at its dust limit", None),
+        ("a bump of a payment that has an output below the dust limit", dust),
+        ("a bump at a rate a step under 1 sat/vB above the payment's", rate_too_low),
+        ("a bump at a rate 1 sat/vB above the payment's", None),
+    ];
+    for (n, way) in ["with a wallet", "with bdk_tx"].into_iter().enumerate() {
+        for (what, refused) in rows {
+            let mut w = world(Policy::Stateful);
+            let p2wpkh = w.pay_to();
+            let p2tr = Lock::for_key(&[9; 48]).script_pubkey;
+            let p2pkh = ScriptBuf::new_p2pkh(&PubkeyHash::from_byte_array([9; 20]));
+            // Pays `to` its dust limit, less `short` sats.
+            let near_dust = |w: &mut World, to: ScriptBuf, limit: u64, short: u64| {
+                assert_eq!(to.minimal_non_dust(), Amount::from_sat(limit));
+                (w.keys_left(), w.pay_script(way, to, Amount::from_sat(limit - short)))
+            };
+            // The lowest rate a bump of `payment` may ask for, in sats per 1000 weight units. 250 is 1 sat/vB.
+            let floor = |payment: &Payment| (payment.review.fee / payment.tx.weight()).to_sat_per_kwu() + 250;
+            let (before, answer) = match what {
+                "a P2WPKH payment a sat below its dust limit of 294 sats" => near_dust(&mut w, p2wpkh, 294, 1),
+                "a P2WPKH payment at its dust limit" => near_dust(&mut w, p2wpkh, 294, 0),
+                "a P2TR payment a sat below its dust limit of 330 sats" => near_dust(&mut w, p2tr, 330, 1),
+                "a P2TR payment at its dust limit" => near_dust(&mut w, p2tr, 330, 0),
+                "a P2PKH payment a sat below its dust limit of 546 sats" => near_dust(&mut w, p2pkh, 546, 1),
+                "a P2PKH payment at its dust limit" => near_dust(&mut w, p2pkh, 546, 0),
+                "a bump of a payment that has an output below the dust limit" => {
+                    // Made by hand, since neither builds one: all but 100 sats of the payment moved to the change.
+                    let candidates = w.candidates();
+                    let change = w.watch.add(&w.signer.new_key());
+                    let (mut unsigned, spent) = w.build(&candidates, &change);
+                    let moved = unsigned.unsigned_tx.output[0].value - Amount::from_sat(100);
+                    unsigned.unsigned_tx.output[0].value -= moved;
+                    unsigned.unsigned_tx.output[1].value += moved;
+                    let first = w.sign(unsigned, spent, change);
+                    (w.keys_left(), w.bump(way, &first, rate(10)))
+                }
+                "a bump at a rate a step under 1 sat/vB above the payment's" => {
+                    let first = w.pay(way, PAY).unwrap();
+                    (w.keys_left(), w.bump(way, &first, FeeRate::from_sat_per_kwu(floor(&first) - 1)))
+                }
+                "a bump at a rate 1 sat/vB above the payment's" => {
+                    let first = w.pay(way, PAY).unwrap();
+                    (w.keys_left(), w.bump(way, &first, FeeRate::from_sat_per_kwu(floor(&first))))
+                }
+                _ => panic!("no such row: {what}"),
+            };
+            match (answer, refused) {
+                (Err(refusal), Some(reasons)) => {
+                    assert!(refusal.contains(reasons[n]), "{what}, {way}: {refusal}");
+                    assert_eq!(w.keys_left(), before, "{what}, {way}: refused, but a one-time key is gone");
+                }
+                (Ok(_), None) => {}
+                (answer, _) => panic!("{what}, {way}: {:?}", answer.map(|payment| payment.review)),
+            }
+        }
+    }
 }
 
 // ---- One rule for every request ----

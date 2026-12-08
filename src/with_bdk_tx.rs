@@ -34,6 +34,15 @@ fn input((coin, signature_bytes): &(Coin, usize)) -> Result<Input, String> {
         .map_err(|e| e.to_string())
 }
 
+/// A payment as `bdk_tx` takes it. `bdk_tx 0.2.0` leaves the dust check to its caller (a TODO on
+/// its `SelectorParams`), so it is made here, the way `bdk_wallet` makes it.
+fn output(script_pubkey: ScriptBuf, value: Amount) -> Result<Output, String> {
+    if value < script_pubkey.minimal_non_dust() {
+        return Err(format!("an output of {} sats is below the dust limit", value.to_sat()));
+    }
+    Ok(Output::with_script(script_pubkey, value))
+}
+
 /// Where the change goes, and what spending it later will cost: `bdk_tx` counts that cost when it
 /// compares coins. It is one more size only the signer knows.
 fn change_script(signer: &Signer, change: &Lock) -> Result<ChangeScript, String> {
@@ -49,11 +58,11 @@ pub fn pay(
     amount: Amount,
     fee_rate: FeeRate,
 ) -> Result<Payment, String> {
+    let payment = output(pay_to, amount)?;
     let candidates = sized(signer, watch.coins())?;
     let change = watch.add(&signer.new_key());
     let inputs = candidates.iter().map(input).collect::<Result<Vec<_>, _>>()?;
-    let params =
-        SelectorParams::new(fee_rate, vec![Output::with_script(pay_to, amount)], change_script(signer, &change)?);
+    let params = SelectorParams::new(fee_rate, vec![payment], change_script(signer, &change)?);
     // Every coin is optional. The lowest fee decides, and each coin's fee follows its signature size.
     let selection = InputCandidates::new([], inputs)
         .into_selection(selection_algorithm_lowest_fee_bnb(fee_rate, 100_000), params)
@@ -75,11 +84,17 @@ pub fn pay(
 /// makes every signature 5777 bytes), this fails. A wallet would offer its other coins as well.
 pub fn bump(signer: &mut Signer, payment: &Payment, fee_rate: FeeRate) -> Result<Payment, String> {
     payment.check()?;
+    // `bdk_wallet` refuses a rate less than 1 sat/vB above what the payment paid. `bdk_tx` would
+    // build the replacement anyway.
+    let paid = payment.review.fee / payment.tx.weight();
+    if fee_rate.to_sat_per_kwu() < paid.to_sat_per_kwu() + FeeRate::BROADCAST_MIN.to_sat_per_kwu() {
+        return Err("the fee rate is less than 1 sat/vB above what the payment paid".into());
+    }
     let resized = sized(signer, payment.spent.iter().map(|(coin, _)| coin.clone()))?;
     let inputs = resized.iter().map(input).collect::<Result<Vec<_>, _>>()?;
     let is_payment = |txout: &&TxOut| txout.script_pubkey != payment.change.script_pubkey;
     let outputs = payment.tx.output.iter().filter(is_payment);
-    let outputs = outputs.map(|txout| Output::with_script(txout.script_pubkey.clone(), txout.value)).collect();
+    let outputs = outputs.map(|txout| output(txout.script_pubkey.clone(), txout.value)).collect::<Result<_, _>>()?;
     let replaced = RbfParams::new([(payment.tx.weight(), payment.review.fee)], Amount::ZERO);
     let params = SelectorParams {
         replace: Some(replaced),
