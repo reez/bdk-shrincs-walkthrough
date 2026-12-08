@@ -13,7 +13,9 @@ use bdk_tx::{
 use bdk_wallet::bitcoin::{Amount, FeeRate, ScriptBuf, TxIn, TxOut};
 
 use crate::signer::Signer;
-use crate::wallet::{check_amount, check_fee_rate, check_replacement, psbt_input, Coin, Lock, WatchList, REPLACEABLE};
+use crate::wallet::{
+    check_amount, check_fee_rate, check_replaceable, check_replacement, psbt_input, Coin, Lock, WatchList, REPLACEABLE,
+};
 use crate::{sign_and_finish, Payment};
 
 /// Each coin with the size the signer says its next signature will have.
@@ -82,10 +84,10 @@ pub fn pay(
 /// that payment's weight and fee, and handed the same coins at the sizes the signer answers now.
 ///
 /// Limit: only the same coins. `bdk_tx` goes by what it is told, so [`Payment::check`] comes
-/// first, and [`check_fee_rate`] after it. With a wrong coin list the result would be a second
-/// payment, and with a wrong fee it might not pay enough to replace the first. If the coins no
-/// longer cover the fee (a lost counter makes every signature 5777 bytes), this fails. A wallet
-/// would offer its other coins as well.
+/// first, and [`check_fee_rate`] and [`check_replaceable`] after it. With a wrong coin list the
+/// result would be a second payment, and with a wrong fee it might not pay enough to replace the
+/// first. If the coins no longer cover the fee (a lost counter makes every signature 5777 bytes),
+/// this fails. A wallet would offer its other coins as well.
 ///
 /// `bdk_tx` asks of the replacement's fee what [`check_replacement`] asks, for 2 WU less than the
 /// real weight. Where that comes to a vbyte, its replacement can be a sat short, so the check is
@@ -93,6 +95,7 @@ pub fn pay(
 pub fn bump(signer: &mut Signer, payment: &Payment, fee_rate: FeeRate) -> Result<Payment, String> {
     payment.check()?;
     check_fee_rate(fee_rate)?;
+    check_replaceable(&payment.tx)?;
     // `bdk_wallet` refuses a rate less than 1 sat/vB above what the payment paid. `bdk_tx` would
     // build the replacement anyway.
     let paid = payment.review.fee / payment.tx.weight();
@@ -113,7 +116,10 @@ pub fn bump(signer: &mut Signer, payment: &Payment, fee_rate: FeeRate) -> Result
     let selection = InputCandidates::new(inputs, [])
         .into_selection(|selector| selector.select_until_target_met(), params)
         .map_err(|e| e.to_string())?;
-    let unsigned = selection.create_psbt(PsbtParams::default()).map_err(|e| e.to_string())?;
+    // The replacement keeps the payment's version and lock time.
+    let (version, min_locktime) = (payment.tx.version, payment.tx.lock_time);
+    let params = PsbtParams { version, min_locktime, ..Default::default() };
+    let unsigned = selection.create_psbt(params).map_err(|e| e.to_string())?;
     check_replacement(&unsigned, &payment.tx, &resized, payment.review.fee)?;
     sign_and_finish(unsigned, resized, payment.change.clone(), signer)
 }

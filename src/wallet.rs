@@ -200,6 +200,18 @@ pub fn check_fee_rate(fee_rate: FeeRate) -> Result<(), String> {
     Ok(())
 }
 
+/// A fee bump keeps a payment's coins, its outputs, its version and its lock time. Each input's
+/// sequence it sets again as the demo sets it, to signal replacement and nothing else. A payment
+/// with another sequence is refused, since its replacement would drop a relative lock, or replace
+/// a payment that did not signal it. Both fee bumps ask this before BDK or the signer is shown
+/// anything.
+pub fn check_replaceable(tx: &Transaction) -> Result<(), String> {
+    if tx.input.iter().any(|txin| txin.sequence != REPLACEABLE) {
+        return Err("the payment has an input whose sequence its fee bump would not keep".into());
+    }
+    Ok(())
+}
+
 /// Builds a payment from SHRINCS coins with BDK.
 ///
 /// `candidates` pairs every spendable coin with the size its signature would have, as answered by
@@ -307,8 +319,8 @@ pub fn show_payment(host: &mut Wallet, tx: &Transaction, prevouts: &[TxOut]) -> 
 /// from adding one of the host wallet's own coins, which the signer cannot sign for. If the coins
 /// no longer cover the fee, this fails before anything is signed.
 ///
-/// Called by itself, it refuses the same fee rates as [`crate::bump`] ([`check_fee_rate`]), before
-/// BDK is asked.
+/// Called by itself, it refuses the same fee rates as [`crate::bump`] ([`check_fee_rate`]) and the
+/// same payments ([`check_replaceable`]), before BDK is asked.
 ///
 /// `bdk_wallet` holds a fee bump to a rate at least 1 sat/vB above what `tx` paid. A node asks
 /// something else ([`check_replacement`]), and BDK's replacement can miss it. One smaller than `tx`
@@ -322,6 +334,7 @@ pub fn build_fee_bump(
     fee_rate: FeeRate,
 ) -> Result<Psbt, String> {
     check_fee_rate(fee_rate)?;
+    check_replaceable(tx)?;
     let of_payment = |coin: &Coin| {
         let spent_by_tx = tx.input.iter().any(|txin| txin.previous_output == coin.outpoint);
         spent_by_tx && host.tx_graph().get_txout(coin.outpoint) == Some(&coin.txout)
@@ -351,6 +364,8 @@ pub fn build_fee_bump(
         .ordering(TxOrdering::Untouched)
         .set_recipients(payments)
         .drain_to(change.script_pubkey.clone())
+        // BDK would set the lock time again, from the chain tip it knows now.
+        .nlocktime(tx.lock_time)
         .fee_rate(fee_rate);
     let replacement = builder.finish().map_err(|e| e.to_string())?;
     let paid = host.calculate_fee(tx).map_err(|e| e.to_string())?;
@@ -367,6 +382,9 @@ pub fn build_fee_bump(
 /// than `tx`, as one with stateful signatures is, can pay for its size and still not pay a higher
 /// rate. So the two rates are compared too.
 ///
+/// The replacement must have `tx`'s version and lock time too. Both fee bumps tell their builder
+/// to keep what it would set again.
+///
 /// For the size, a coin in `resized` counts at the size of its next signature. A coin left out of
 /// it counts with the witness it has in `tx`, the one BDK sets the fee for.
 pub fn check_replacement(
@@ -375,6 +393,12 @@ pub fn check_replacement(
     resized: &[(Coin, usize)],
     paid: Amount,
 ) -> Result<(), String> {
+    if replacement.unsigned_tx.version != tx.version {
+        return Err("the replacement would not keep the payment's version".into());
+    }
+    if replacement.unsigned_tx.lock_time != tx.lock_time {
+        return Err("the replacement would not keep the payment's lock time".into());
+    }
     // Two bytes say that there are witnesses, and each witness starts with a count of its items.
     let mut weight = replacement.unsigned_tx.weight() + Weight::from_wu(2);
     for txin in &replacement.unsigned_tx.input {

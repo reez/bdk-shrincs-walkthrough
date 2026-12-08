@@ -19,8 +19,8 @@ use bdk_wallet::bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
 use bdk_wallet::bitcoin::taproot::{ControlBlock, LeafVersion, TapLeafHash, TaprootBuilder};
 use bdk_wallet::bitcoin::transaction::Version;
 use bdk_wallet::bitcoin::{
-    absolute, Amount, BlockHash, FeeRate, Network, OutPoint, Psbt, PubkeyHash, ScriptBuf, Transaction, TxIn, TxOut,
-    Txid, Weight, Witness,
+    absolute, Amount, BlockHash, FeeRate, Network, OutPoint, Psbt, PubkeyHash, ScriptBuf, Sequence, Transaction, TxIn,
+    TxOut, Txid, Weight, Witness,
 };
 use bdk_wallet::chain::{BlockId, ConfirmationBlockTime};
 use bdk_wallet::{KeychainKind, Update, Wallet};
@@ -1415,6 +1415,87 @@ fn a_replacement_pays_a_higher_fee_rate_than_its_payment_or_is_refused() {
         assert!(paid + 514 <= fee.to_sat(), "{what}");
         let answer = check_replacement(&replacement, &first.tx, &resized, Amount::from_sat(paid));
         assert_eq!(answer.err().as_deref(), refused, "a payment that paid {what}");
+    }
+}
+
+/// A fee bump keeps a payment's coins, its outputs, its version and its lock time. Each input's
+/// sequence it sets again as the demo sets it, to signal replacement and nothing else. So a payment
+/// with another sequence is refused before BDK or the signer is shown anything, in the same words
+/// on both paths, and no one-time key is used. Its replacement would drop a relative lock, or
+/// replace a payment that did not signal it.
+///
+/// Each row is a payment, validly signed with that one thing set, and why its fee bump is refused
+/// (`None`: it goes through, and the replacement has all three as the payment has them).
+#[test]
+fn a_fee_bump_of_a_payment_it_would_not_keep_as_set_is_refused() {
+    let sequence = Some("the payment has an input whose sequence its fee bump would not keep");
+    let rows = [
+        ("nothing set another way", None),
+        ("version 1", None),
+        ("version 3", None),
+        ("a lock time of 200", None),
+        ("a relative lock of six blocks on its first input", sequence),
+        ("a second input that does not signal replacement", sequence),
+        ("no input that signals replacement", sequence),
+    ];
+    let set =
+        |tx: &Transaction| (tx.version, tx.lock_time, tx.input.iter().map(|txin| txin.sequence).collect::<Vec<_>>());
+    for way in ["with a wallet", "with bdk_tx"] {
+        for (what, refused) in rows {
+            let mut w = world(Policy::Stateful);
+            let candidates = w.candidates();
+            let change = w.watch.add(&w.signer.new_key());
+            let (mut unsigned, spent) = w.build(&candidates, &change);
+            let tx = &mut unsigned.unsigned_tx;
+            match what {
+                "nothing set another way" => {}
+                "version 1" => tx.version = Version::ONE,
+                "version 3" => tx.version = Version(3),
+                "a lock time of 200" => tx.lock_time = absolute::LockTime::from_consensus(200),
+                "a relative lock of six blocks on its first input" => tx.input[0].sequence = Sequence::from_height(6),
+                "a second input that does not signal replacement" => {
+                    tx.input[1].sequence = Sequence::ENABLE_LOCKTIME_NO_RBF
+                }
+                "no input that signals replacement" => {
+                    tx.input.iter_mut().for_each(|txin| txin.sequence = Sequence::ENABLE_LOCKTIME_NO_RBF)
+                }
+                _ => panic!("no such row: {what}"),
+            }
+            // Signed as it is, and its parts agree.
+            let first = w.sign(unsigned, spent, change);
+            first.check().unwrap();
+            let before = w.keys_left();
+            match (w.bump(way, &first, rate(10)), refused) {
+                (Err(refusal), Some(reason)) => {
+                    assert_eq!(refusal, reason, "{what}, {way}");
+                    assert_eq!(w.keys_left(), before, "{what}, {way}: refused, but a one-time key is gone");
+                    let shown = w.host.tx_graph().get_tx(first.tx.compute_txid()).is_some();
+                    assert!(!shown, "{what}, {way}: refused, but BDK was shown the payment");
+                    // The wallet's builder by itself, and BDK alone, once BDK holds the payment.
+                    show_payment(&mut w.host, &first.tx, &first.prevouts).unwrap();
+                    let built = build_fee_bump(&mut w.host, &first.tx, &first.spent, &first.change, rate(10));
+                    assert_eq!(built.err().as_deref(), Some(reason), "{what}, built by itself");
+                    let alone = today::fee_bump(&mut w.host, &first.tx, &first.change, rate(10));
+                    assert_eq!(alone.err().as_deref(), Some(reason), "{what}, built by BDK alone");
+                }
+                (Ok(bumped), None) => assert_eq!(set(&bumped.tx), set(&first.tx), "{what}, {way}"),
+                (answer, _) => panic!("{what}, {way}: {:?}", answer.map(|payment| payment.review)),
+            }
+        }
+    }
+
+    // A replacement that has another version or lock time is refused, whoever built it.
+    let mut w = world(Policy::Stateful);
+    let first = w.pay("with a wallet", PAY).unwrap();
+    show_payment(&mut w.host, &first.tx, &first.prevouts).unwrap();
+    let replacement = today::fee_bump(&mut w.host, &first.tx, &first.change, rate(10)).unwrap();
+    assert_eq!(check_replacement(&replacement, &first.tx, &[], first.review.fee), Ok(()));
+    let (mut version, mut lock_time) = (replacement.clone(), replacement);
+    version.unsigned_tx.version = Version(3);
+    lock_time.unsigned_tx.lock_time = absolute::LockTime::from_consensus(200);
+    for (replacement, what) in [(version, "version"), (lock_time, "lock time")] {
+        let refusal = check_replacement(&replacement, &first.tx, &[], first.review.fee).unwrap_err();
+        assert_eq!(refusal, format!("the replacement would not keep the payment's {what}"));
     }
 }
 

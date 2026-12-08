@@ -101,11 +101,11 @@ pub fn pay(
     sign_and_finish(unsigned, spent, change, signer)
 }
 
-/// A fee bump, start to finish: check the payment ([`Payment::check`]) and the fee rate
-/// ([`wallet::check_fee_rate`]), ask the signer for the sizes again (a stateful signature grows
-/// with each use), show the payment to BDK, let BDK rebuild with each coin handed to it once more
-/// at its new size, check the fee BDK set ([`wallet::check_replacement`]), then sign, finish and
-/// check as before.
+/// A fee bump, start to finish: check the payment ([`Payment::check`]), the fee rate
+/// ([`wallet::check_fee_rate`]) and the payment's sequences ([`wallet::check_replaceable`]), ask
+/// the signer for the sizes again (a stateful signature grows with each use), show the payment to
+/// BDK, let BDK rebuild with each coin handed to it once more at its new size, check what BDK built
+/// ([`wallet::check_replacement`]), then sign, finish and check as before.
 ///
 /// The signer is asked before BDK is shown anything. It refuses a key that is not its own, so BDK
 /// is only shown a payment this signer signed.
@@ -117,6 +117,7 @@ pub fn bump(
 ) -> Result<Payment, String> {
     payment.check()?;
     wallet::check_fee_rate(fee_rate)?;
+    wallet::check_replaceable(&payment.tx)?;
     let mut resized = Vec::new();
     for (coin, _) in &payment.spent {
         let size = signer.next_signature_size(&coin.lock.key).map_err(|refused| format!("{refused:?}"))?;
