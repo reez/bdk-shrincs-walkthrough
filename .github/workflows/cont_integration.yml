@@ -1,0 +1,67 @@
+on: [push, pull_request]
+
+# Runs the tests and the walkthrough itself on stable Rust and on the MSRV (1.85.0): `cargo run`
+# and the bdk_tx example must still get to the end. Then format, clippy and docs on stable.
+
+name: CI
+
+# Read access for checkout, nothing else.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test & Run (${{ matrix.rust }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        rust:
+          - stable
+          - 1.85.0 # MSRV
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          toolchain: ${{ matrix.rust }}
+          cache: true
+          rustflags: "-D warnings"
+      - name: Test
+        run: cargo test --workspace --locked
+      - name: Run the walkthrough
+        run: cargo run --locked
+      - name: Run the bdk_tx example
+        run: cargo run --locked --example bdk_tx
+
+  lint:
+    name: Fmt, Clippy & Docs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # Stable only: clippy on the MSRV warns about two things later releases let pass
+      # (format_collect, comparison_chain).
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+          cache: true
+          rustflags: "-D warnings"
+      - name: Check fmt
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Check docs
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --no-deps --locked
