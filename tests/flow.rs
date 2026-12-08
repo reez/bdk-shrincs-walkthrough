@@ -1144,6 +1144,15 @@ fn a_fee_bump_replaces_the_payment_or_is_refused_with_and_without_a_wallet() {
     }
 }
 
+/// A world whose second key has run out of one-time keys, so its coin is signed for statelessly.
+fn out_of_one_time_keys(mut w: World) -> World {
+    for n in 5..32 {
+        let size = w.signer.next_signature_size(&w.keys[1]).unwrap();
+        w.signer.sign(&w.keys[1], [n; 32], size).unwrap();
+    }
+    w
+}
+
 /// A node takes a replacement only if its fee is no less than the payment paid, with the
 /// replacement's own size paid for on top (BIP-125 rules 3 and 4). [`check_replacement`] asks
 /// 1 sat/vB for that size, and both fee bumps ask it before anything is signed. `bdk_wallet` asks
@@ -1168,6 +1177,10 @@ fn a_fee_bump_pays_for_its_own_size_on_top_of_the_payments_fee_or_is_refused() {
         // 150,000 sats, a fee of 31,845 sats, and a replacement of 6,197 WU.
         ("one stateless coin that leaves 33,395 sats, which is 31,845 and 1,550", None),
         ("one stateless coin that leaves a sat less", Some([too_little, too_little])),
+        // All three coins, one of them under a key that has run out of one-time keys: a fee of 39,865
+        // sats, and a replacement of 7,833 WU.
+        ("three coins that leave 41,824 sats, which is 39,865 and 1,959", None),
+        ("three coins that leave a sat less", Some([too_little, too_little])),
         // Made by hand, since neither builds one. At 6 sat/vB the replacement is 164 vB smaller. With a
         // wallet it would pay 3,081 sats, less than the 3,388 it replaces. `bdk_tx` is a sat short again.
         ("a payment with its change in five outputs", Some([too_little, too_little])),
@@ -1177,11 +1190,25 @@ fn a_fee_bump_pays_for_its_own_size_on_top_of_the_payments_fee_or_is_refused() {
         ("a payment bumped at the lowest rate either takes", Some([too_little, too_little])),
         ("the same payment, bumped a step above that", None),
     ];
+    // A payment with its change in five outputs, made by hand, since neither builds one. The four
+    // outputs, and `more` sats of fee on top of the 2,528 BDK set, come out of the change.
+    let five_outputs = |more: u64| {
+        let mut w = world(Policy::Stateful);
+        let candidates = w.candidates();
+        let change = w.watch.add(&w.signer.new_key());
+        let (mut unsigned, spent) = w.build(&candidates, &change);
+        let small = TxOut { value: Amount::from_sat(1_000), script_pubkey: change.script_pubkey.clone() };
+        unsigned.unsigned_tx.output[1].value -= small.value * 4 + Amount::from_sat(more);
+        unsigned.unsigned_tx.output.extend(vec![small; 4]);
+        unsigned.outputs.extend(vec![Default::default(); 4]);
+        let first = w.sign(unsigned, spent, change);
+        assert_eq!(first.review.fee, Amount::from_sat(2_528 + more));
+        (w, first)
+    };
     // A row's payment in its own world, and the rate its fee is bumped at.
     let made = |what: &str| {
         // Pays all but `sats` of its coins at 20 sat/vB.
-        let leaving = |policy: Policy, coins: u64, sats: u64, fee: u64| {
-            let mut w = world(policy);
+        let leaving = |mut w: World, coins: u64, sats: u64, fee: u64| {
             let first = w.pay_at("with a wallet", w.pay_to(), Amount::from_sat(coins - sats), rate(20)).unwrap();
             let spent: Amount = first.spent.iter().map(|(coin, _)| coin.txout.value).sum();
             assert_eq!((spent, first.review.fee), (Amount::from_sat(coins), Amount::from_sat(fee)), "{what}");
@@ -1189,26 +1216,25 @@ fn a_fee_bump_pays_for_its_own_size_on_top_of_the_payments_fee_or_is_refused() {
         };
         match what {
             "two coins that leave 10,581 sats, which is 10,110 and 471" => {
-                leaving(Policy::Stateful, 250_000, 10_581, 10_110)
+                leaving(world(Policy::Stateful), 250_000, 10_581, 10_110)
             }
-            "two coins that leave a sat less" => leaving(Policy::Stateful, 250_000, 10_580, 10_110),
-            "two coins that leave two sats less" => leaving(Policy::Stateful, 250_000, 10_579, 10_110),
+            "two coins that leave a sat less" => leaving(world(Policy::Stateful), 250_000, 10_580, 10_110),
+            "two coins that leave two sats less" => leaving(world(Policy::Stateful), 250_000, 10_579, 10_110),
             "one stateless coin that leaves 33,395 sats, which is 31,845 and 1,550" => {
-                leaving(Policy::StatelessOnly, 150_000, 33_395, 31_845)
+                leaving(world(Policy::StatelessOnly), 150_000, 33_395, 31_845)
             }
-            "one stateless coin that leaves a sat less" => leaving(Policy::StatelessOnly, 150_000, 33_394, 31_845),
+            "one stateless coin that leaves a sat less" => {
+                leaving(world(Policy::StatelessOnly), 150_000, 33_394, 31_845)
+            }
+            "three coins that leave 41,824 sats, which is 39,865 and 1,959" => {
+                leaving(out_of_one_time_keys(world(Policy::Stateful)), 310_000, 41_824, 39_865)
+            }
+            "three coins that leave a sat less" => {
+                leaving(out_of_one_time_keys(world(Policy::Stateful)), 310_000, 41_823, 39_865)
+            }
             "a payment with its change in five outputs" => {
-                let mut w = world(Policy::Stateful);
-                let candidates = w.candidates();
-                let change = w.watch.add(&w.signer.new_key());
-                let (mut unsigned, spent) = w.build(&candidates, &change);
-                let small = TxOut { value: Amount::from_sat(1_000), script_pubkey: change.script_pubkey.clone() };
-                // The four outputs, and 860 sats more of fee, come out of the change.
-                unsigned.unsigned_tx.output[1].value -= small.value * 4 + Amount::from_sat(860);
-                unsigned.unsigned_tx.output.extend(vec![small; 4]);
-                unsigned.outputs.extend(vec![Default::default(); 4]);
-                let first = w.sign(unsigned, spent, change);
-                assert_eq!(first.review.fee, Amount::from_sat(3_388));
+                // 860 sats more of fee, which makes 3,388.
+                let (w, first) = five_outputs(860);
                 (w, first, rate(6))
             }
             "a payment bumped at the lowest rate either takes" | "the same payment, bumped a step above that" => {
@@ -1243,11 +1269,18 @@ fn a_fee_bump_pays_for_its_own_size_on_top_of_the_payments_fee_or_is_refused() {
         }
     }
 
-    // BDK alone builds the five-output payment's replacement too low as well, and is refused the
-    // same way.
-    let (mut w, first, fee_rate) = made("a payment with its change in five outputs");
-    show_payment(&mut w.host, &first.tx, &first.prevouts).unwrap();
-    assert_eq!(today::fee_bump(&mut w.host, &first.tx, &first.change, fee_rate).unwrap_err(), too_little);
+    // BDK alone builds the five-output payment's replacement as well: 3,049 sats for 506 vB, its size
+    // with the payment's own signatures. It is refused for a payment that paid more than that, and for
+    // one that paid less and leaves it a sat short of that size. A sat less paid, and it goes through.
+    for (more, goes_through) in [(860, false), (16, false), (15, true)] {
+        let (mut w, first) = five_outputs(more);
+        show_payment(&mut w.host, &first.tx, &first.prevouts).unwrap();
+        let alone = today::fee_bump(&mut w.host, &first.tx, &first.change, rate(6));
+        match goes_through {
+            true => assert_eq!(alone.unwrap().fee().unwrap(), first.review.fee + Amount::from_sat(506)),
+            false => assert_eq!(alone.unwrap_err(), too_little, "a payment that paid {}", first.review.fee),
+        }
+    }
 }
 
 /// The size [`check_replacement`] holds a replacement to. A coin in `resized` counts at the size of
@@ -1257,30 +1290,40 @@ fn a_fee_bump_pays_for_its_own_size_on_top_of_the_payments_fee_or_is_refused() {
 /// outputs are the same. A coin of neither is refused.
 ///
 /// Each size is asked for twice. A payment fee that leaves the replacement exactly 1 sat/vB of that
-/// size on top goes through, and a sat more is refused. The three payments weigh two, none and one
-/// weight unit past a whole vbyte, so a count that is one unit off either way shows in one of them.
-/// The last is from all three coins, one of them under a key that has run out of one-time keys.
+/// size on top goes through, and a sat more is refused. So is a payment fee as high as the
+/// replacement's own, or a sat under it.
+///
+/// The payments are of one, two and three coins, with signatures that grow, ones that do not, and
+/// both together (a key that has run out of one-time keys). They weigh none, one and two weight
+/// units past a whole vbyte, so a count that is one unit off either way, for the whole replacement
+/// or for one coin, shows in one of them.
 #[test]
 fn a_replacement_is_held_to_the_size_it_is_signed_at() {
     let too_little = "the replacement would not pay for its own size on top of what the payment paid";
-    for (policy, sats, past_a_vbyte) in
-        [(Policy::Stateful, 200_000, 2), (Policy::StatelessOnly, 200_000, 0), (Policy::Stateful, 250_000, 1)]
-    {
-        let mut w = world(policy);
-        if sats == 250_000 {
-            for n in 5..32 {
-                let size = w.signer.next_signature_size(&w.keys[1]).unwrap();
-                w.signer.sign(&w.keys[1], [n; 32], size).unwrap();
-            }
-        }
+    // Each payment: the signer, whether the second key has run out, the amount, how many coins that
+    // takes, and how many weight units past a whole vbyte the payment is.
+    for (policy, run_out, sats, coins, past_a_vbyte) in [
+        (Policy::Stateful, false, 200_000, 2, 2),
+        (Policy::StatelessOnly, false, 200_000, 2, 0),
+        (Policy::Stateful, true, 250_000, 3, 1),
+        (Policy::Stateful, false, 250_000, 3, 0),
+        (Policy::Stateful, false, 50_000, 1, 0),
+        (Policy::StatelessOnly, false, 50_000, 1, 1),
+    ] {
+        let mut w = if run_out { out_of_one_time_keys(world(policy)) } else { world(policy) };
         let first = w.pay("with a wallet", Amount::from_sat(sats)).unwrap();
-        assert_eq!(first.tx.weight().to_wu() % 4, past_a_vbyte);
+        assert_eq!((first.spent.len(), first.tx.weight().to_wu() % 4), (coins, past_a_vbyte));
         show_payment(&mut w.host, &first.tx, &first.prevouts).unwrap();
         let held_to = |replacement: &Psbt, resized: &[(Coin, usize)], vsize: usize| {
             let leaves = replacement.fee().unwrap() - Amount::from_sat(vsize as u64);
             assert_eq!(check_replacement(replacement, &first.tx, resized, leaves), Ok(()));
             let a_sat_more = leaves + Amount::from_sat(1);
             assert_eq!(check_replacement(replacement, &first.tx, resized, a_sat_more).unwrap_err(), too_little);
+            // A payment that paid as much as the replacement would, or a sat less, is not replaced.
+            let as_much = replacement.fee().unwrap();
+            for paid in [as_much, as_much - Amount::from_sat(1)] {
+                assert_eq!(check_replacement(replacement, &first.tx, resized, paid).unwrap_err(), too_little);
+            }
         };
 
         let alone = today::fee_bump(&mut w.host, &first.tx, &first.change, rate(10)).unwrap();
@@ -1294,18 +1337,26 @@ fn a_replacement_is_held_to_the_size_it_is_signed_at() {
         assert_eq!(signed.tx.weight().to_wu() % 4, past_a_vbyte);
         // A stateful signature grows with each use, so the two sizes differ.
         assert_eq!(signed.tx.vsize() > first.tx.vsize(), policy == Policy::Stateful);
+        // A replacement that has lost a previous output has no fee to check, and is refused.
+        let mut lost = unsigned.clone();
+        lost.inputs[0].witness_utxo = None;
+        let refusal = check_replacement(&lost, &first.tx, &resized, Amount::ZERO).unwrap_err();
+        assert!(refusal.contains("UTXO information is not present"), "{refusal}");
 
         // Only the second coin resized. It counts as it is signed above, and the others as the payment
-        // has them.
-        let second = [resized[1].clone()];
-        let mixed = build_fee_bump(&mut w.host, &first.tx, &second, &first.change, rate(10)).unwrap();
-        let witness = |txin: &TxIn| {
-            let of = if txin.previous_output == second[0].0.outpoint { &signed.tx } else { &first.tx };
-            of.input.iter().find(|spent| spent.previous_output == txin.previous_output).unwrap().witness.size()
-        };
-        let witnesses: usize = mixed.unsigned_tx.input.iter().map(witness).sum();
-        let weight = mixed.unsigned_tx.weight() + Weight::from_wu(2 + witnesses as u64);
-        held_to(&mixed, &second, weight.to_vbytes_ceil() as usize);
+        // has them. Nothing is signed at these sizes, so the size is summed here as the code sums it.
+        // The two cases above hold that sum to a signed size.
+        if let Some(second) = resized.get(1) {
+            let second = [second.clone()];
+            let mixed = build_fee_bump(&mut w.host, &first.tx, &second, &first.change, rate(10)).unwrap();
+            let witness = |txin: &TxIn| {
+                let of = if txin.previous_output == second[0].0.outpoint { &signed.tx } else { &first.tx };
+                of.input.iter().find(|spent| spent.previous_output == txin.previous_output).unwrap().witness.size()
+            };
+            let witnesses: usize = mixed.unsigned_tx.input.iter().map(witness).sum();
+            let weight = mixed.unsigned_tx.weight() + Weight::from_wu(2 + witnesses as u64);
+            held_to(&mixed, &second, weight.to_vbytes_ceil() as usize);
+        }
 
         // Replacements that spend another coin, which neither fee bump builds: by itself, and after a
         // coin of the payment.
@@ -1313,12 +1364,18 @@ fn a_replacement_is_held_to_the_size_it_is_signed_at() {
         let other = w.candidates().into_iter().find(unspent);
         let Some(other) = other else { continue };
         let (to, change) = (w.pay_to(), w.watch.add(&w.signer.new_key()));
-        for (coins, sats) in [(vec![other.clone()], 50_000), (vec![resized[0].clone(), other.clone()], 160_000)] {
-            let (stray, _) =
-                build_payment(&mut w.host, &coins, to.clone(), Amount::from_sat(sats), &change, rate(5)).unwrap();
+        // The second pays all but 50,000 sats of its two coins, so it takes both.
+        let both = resized[0].0.txout.value + other.0.txout.value - Amount::from_sat(50_000);
+        for (coins, amount) in
+            [(vec![other.clone()], Amount::from_sat(50_000)), (vec![resized[0].clone(), other.clone()], both)]
+        {
+            let (stray, _) = build_payment(&mut w.host, &coins, to.clone(), amount, &change, rate(5)).unwrap();
             assert_eq!(stray.unsigned_tx.input.len(), coins.len());
-            let refusal = check_replacement(&stray, &first.tx, &resized, Amount::ZERO).unwrap_err();
-            assert_eq!(refusal, format!("{} is not a coin of the payment", other.0.outpoint));
+            // Whether or not the payment's coins are resized.
+            for resized in [resized.as_slice(), &[]] {
+                let refusal = check_replacement(&stray, &first.tx, resized, Amount::ZERO).unwrap_err();
+                assert_eq!(refusal, format!("{} is not a coin of the payment", other.0.outpoint));
+            }
         }
     }
 }
@@ -1459,7 +1516,8 @@ fn the_bdk_tx_path_refuses_what_the_wallet_refuses() {
 /// refused (`None`: they get past the checks). Every row is asked as a payment. A row that pays
 /// 200,000 sats is also the rate of a fee bump, of a payment of 200,000 sats at 5 sat/vB. Then the
 /// refused rows are asked of a signer that does not have the coins' keys, of a fee bump whose
-/// payment is refused, and of the wallet's two builders by themselves.
+/// payment is refused, of the wallet's builders by themselves, of a watch list with no coin, and of
+/// a fee bump of a one-coin payment.
 #[test]
 fn any_amount_and_fee_rate_is_refused_at_no_cost_or_paid_at_that_rate() {
     let zero = Some("the fee rate is zero");
@@ -1609,11 +1667,47 @@ fn any_amount_and_fee_rate_is_refused_at_no_cost_or_paid_at_that_rate() {
             show_payment(&mut w.host, &first.tx, &first.prevouts).unwrap();
         }
         for (number, amount, fee_rate, reason) in &refused_rows {
-            let built = build_payment(&mut w.host, &candidates, to.clone(), *amount, &first.change, *fee_rate);
-            assert_eq!(built.err().as_deref(), Some(*reason), "{number}, built by itself");
+            // With the coins to choose from, and with none.
+            for candidates in [candidates.as_slice(), &[]] {
+                let built = build_payment(&mut w.host, candidates, to.clone(), *amount, &first.change, *fee_rate);
+                assert_eq!(built.err().as_deref(), Some(*reason), "{number}, built by itself");
+            }
             if *amount == PAY {
                 let built = build_fee_bump(&mut w.host, &first.tx, &first.spent, &first.change, *fee_rate);
                 assert_eq!(built.err().as_deref(), Some(*reason), "{number}, in a fee bump built by itself");
+                let built = today::fee_bump(&mut w.host, &first.tx, &first.change, *fee_rate);
+                assert_eq!(built.err().as_deref(), Some(*reason), "{number}, in a fee bump BDK builds alone");
+                // The signer without the keys once more: the rate comes first after BDK was shown the
+                // payment as well.
+                let answers = [
+                    bump(&mut w.host, &mut stranger, &first, *fee_rate),
+                    with_bdk_tx::bump(&mut stranger, &first, *fee_rate),
+                ];
+                for answer in answers {
+                    assert_eq!(answer.err().as_deref(), Some(*reason), "{number}, in a fee bump, shown: {shown}");
+                }
+            }
+        }
+    }
+
+    // A watch list with no coin, and a fee bump of a payment of one coin.
+    for way in ["with a wallet", "with bdk_tx"] {
+        let mut none = world(Policy::Stateful);
+        none.watch = WatchList::default();
+        let mut one = world(Policy::Stateful);
+        let small = one.pay(way, Amount::from_sat(50_000)).unwrap();
+        assert_eq!(small.spent.len(), 1);
+        for (number, amount, fee_rate, reason) in &refused_rows {
+            let refusal = none.pay_at(way, to.clone(), *amount, *fee_rate).err();
+            assert_eq!(refusal.as_deref(), Some(*reason), "{number}, paid {way} with no coin");
+            assert!(!none.signer.has_key(&next_key), "{number}, {way}: refused, but a key was made for the change");
+            if *amount == PAY {
+                let before = one.keys_left();
+                let refusal = one.bump(way, &small, *fee_rate).err();
+                assert_eq!(refusal.as_deref(), Some(*reason), "{number}, in a fee bump {way} of one coin");
+                assert_eq!(one.keys_left(), before, "{number}, {way}: refused, but a one-time key is gone");
+                let shown = one.host.tx_graph().get_tx(small.tx.compute_txid()).is_some();
+                assert!(!shown, "{number}, {way}: refused, but BDK was shown the payment");
             }
         }
     }
