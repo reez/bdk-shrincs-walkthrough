@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use bdk_shrincs_walkthrough::signer::{Policy, Refused, Signer};
 use bdk_shrincs_walkthrough::wallet::{
-    build_fee_bump, build_payment, check_spend, shared_key_address, show_payment, Coin, Lock, WatchList,
+    build_fee_bump, build_payment, check_spend, hash_to_sign, shared_key_address, show_payment, Coin, Lock, WatchList,
 };
 use bdk_shrincs_walkthrough::{bump, pay, psbt, today, with_bdk_tx, Payment};
 use bdk_wallet::bitcoin::bip32::{Xpriv, Xpub};
@@ -14,7 +14,7 @@ use bdk_wallet::bitcoin::hashes::Hash;
 use bdk_wallet::bitcoin::psbt::raw::ProprietaryKey;
 use bdk_wallet::bitcoin::secp256k1::Secp256k1;
 use bdk_wallet::bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
-use bdk_wallet::bitcoin::taproot::{ControlBlock, LeafVersion, TapLeafHash};
+use bdk_wallet::bitcoin::taproot::{ControlBlock, LeafVersion, TapLeafHash, TaprootBuilder};
 use bdk_wallet::bitcoin::transaction::Version;
 use bdk_wallet::bitcoin::{
     absolute, Amount, BlockHash, FeeRate, Network, OutPoint, Psbt, ScriptBuf, Transaction, TxIn, TxOut, Txid, Weight,
@@ -247,6 +247,38 @@ fn a_key_made_after_a_restore_signs_statelessly() {
 }
 
 #[test]
+fn a_restored_signer_has_forgotten_the_signatures_it_made() {
+    let mut signer = Signer::new([1; 32], Policy::Stateful);
+    let key = signer.new_key();
+    assert_eq!(signer.sign(&key, [7; 32], 548).unwrap().len(), 548);
+    signer.restore_from_seed();
+    // The same hash again is not answered from memory.
+    assert_eq!(signer.sign(&key, [7; 32], 548), Err(Refused::SizeChanged { now: 5777 }));
+    assert_eq!(signer.sign(&key, [7; 32], 5777).unwrap().len(), 5777);
+}
+
+#[test]
+fn a_key_uses_each_one_time_key_once_and_then_signs_statelessly() {
+    let mut signer = Signer::new([1; 32], Policy::Stateful);
+    let key = signer.new_key();
+    let mut used = Vec::new();
+    for n in 0..34u8 {
+        assert_eq!(signer.one_time_keys_left(&key), 32u128.saturating_sub(n.into()), "signature {n}");
+        let size = signer.next_signature_size(&key).unwrap();
+        let signature = signer.sign(&key, [n; 32], size).unwrap();
+        assert_eq!(signature.len(), size, "signature {n}");
+        // Read off the signature itself: which one-time key made it, if any.
+        match shrincs::signature_kind(&signature).unwrap() {
+            shrincs::SignatureKind::Stateful(one_time_key) => {
+                assert!(n < 32 && !used.contains(&one_time_key), "signature {n}");
+                used.push(one_time_key);
+            }
+            shrincs::SignatureKind::Stateless => assert!(n >= 32, "signature {n}"),
+        }
+    }
+}
+
+#[test]
 fn a_request_for_another_sighash_type_is_refused_before_anything_is_signed() {
     let mut w = world(Policy::Stateful);
     let candidates = w.candidates();
@@ -435,6 +467,80 @@ fn a_script_sig_is_dropped_by_finish_and_refused_by_the_check() {
     assert_eq!(check_spend(&tx, &prevouts).unwrap_err(), "the scriptSig is not empty");
 }
 
+/// A good SHRINCS signature is not enough. Each row spends one output with a signature that
+/// verifies: what is odd about the spend, what the check answers (`None`: valid), then the output,
+/// the leaf script and the control block.
+#[test]
+fn a_good_signature_does_not_make_an_odd_spend_valid() {
+    let mut signer = Signer::new([1; 32], Policy::Stateful);
+    let lock = Lock::for_key(&signer.new_key());
+    let (leaf, block, c2) = (lock.leaf_script.clone(), lock.control_block.clone(), lock.control_block.leaf_version);
+    // An output with one leaf under the unspendable key, as `Lock::for_key` builds it, for any leaf.
+    let output = |leaf: &ScriptBuf, version| {
+        let tree = TaprootBuilder::new().add_leaf_with_ver(0, leaf.clone(), version).unwrap();
+        let tree = tree.finalize(&Secp256k1::new(), block.internal_key).unwrap();
+        (ScriptBuf::new_p2tr_tweaked(tree.output_key()), tree.control_block(&(leaf.clone(), version)).unwrap())
+    };
+    let bent = |bend: fn(&mut Vec<u8>)| {
+        let mut bytes = leaf.to_bytes();
+        bend(&mut bytes);
+        let bent = ScriptBuf::from_bytes(bytes);
+        let (script_pubkey, control_block) = output(&bent, c2);
+        (script_pubkey, bent, control_block)
+    };
+    let v0 = ScriptBuf::from_bytes([&[0x00], &lock.script_pubkey.as_bytes()[1..]].concat());
+    let (as_c0, block_c0) = output(&leaf, LeafVersion::TapScript);
+    let another = Lock::for_key(&[7; 48]).script_pubkey;
+    let not_the_leaf = Some("the leaf is not <0x01 || key> OP_CHECKSIG");
+    let rows = [
+        ("nothing odd", None, (lock.script_pubkey.clone(), leaf.clone(), block.clone())),
+        ("a witness v0 output of the same 32 bytes", Some("not a P2TR output"), (v0, leaf.clone(), block.clone())),
+        ("the leaf as version 0xC0", Some("the leaf version is not 0xC2"), (as_c0, leaf.clone(), block_c0)),
+        (
+            "the output of another key",
+            Some("the output does not commit to this leaf"),
+            (another, leaf.clone(), block.clone()),
+        ),
+        ("a push of 48 bytes", not_the_leaf, bent(|leaf| leaf[0] = 48)),
+        ("another flag before the key", not_the_leaf, bent(|leaf| leaf[1] = 0x02)),
+        ("OP_CHECKSIGVERIFY after the key", not_the_leaf, bent(|leaf| leaf[50] = 0xad)),
+        ("one more opcode", not_the_leaf, bent(|leaf| leaf.push(0x51))),
+    ];
+    for (odd, answer, (script_pubkey, leaf, control_block)) in rows {
+        let prevouts = [TxOut { value: Amount::from_sat(60_000), script_pubkey }];
+        let mut tx = Transaction {
+            version: Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![TxIn::default()],
+            output: vec![],
+        };
+        let hash = hash_to_sign(&tx, 0, &prevouts, TapLeafHash::from_script(&leaf, c2)).unwrap();
+        let size = signer.next_signature_size(&lock.key).unwrap();
+        let signature = signer.sign(&lock.key, hash, size).unwrap();
+        assert!(shrincs::shrincs_verify(&hash, &signature, b"bitcoin-tx", &lock.key), "{odd}");
+        tx.input[0].witness = Witness::from_slice(&[signature, leaf.to_bytes(), control_block.serialize()]);
+        assert_eq!(check_spend(&tx, &prevouts).err().as_deref(), answer, "{odd}");
+    }
+}
+
+#[test]
+fn a_spend_needs_one_previous_output_per_input_and_three_witness_items() {
+    let mut w = world(Policy::Stateful);
+    let to = w.pay_to();
+    let payment = pay(&mut w.host, &mut w.watch, &mut w.signer, to, PAY, rate(5)).unwrap();
+    let one_each = "one previous output per input is needed";
+    assert_eq!(check_spend(&payment.tx, &[]).unwrap_err(), one_each);
+    assert_eq!(check_spend(&payment.tx, &payment.prevouts[..1]).unwrap_err(), one_each);
+    let one_more = [&payment.prevouts[..], &payment.prevouts[..1]].concat();
+    assert_eq!(check_spend(&payment.tx, &one_more).unwrap_err(), one_each);
+
+    // A fourth item that starts with 0x50 would be an annex, which the signed hash does not cover.
+    let mut with_annex = payment.tx.clone();
+    with_annex.input[0].witness.push([0x50]);
+    let three_items = "the witness must be: signature, leaf script, control block";
+    assert_eq!(check_spend(&with_annex, &payment.prevouts).unwrap_err(), three_items);
+}
+
 #[test]
 fn each_signature_covers_the_script_path_hash_under_the_bitcoin_tx_context() {
     let mut w = world(Policy::Stateful);
@@ -579,6 +685,14 @@ fn a_fee_bump_can_be_bumped_again() {
     assert_eq!(third.review.signature_bytes, [580, 660]);
     assert_eq!(w.signer.one_time_keys_left(&w.keys[2]), 29);
     assert!((14.95..=15.05).contains(&third.fee_rate()), "{}", third.fee_rate());
+
+    // Six more times. BDK has to rank each replacement above the one before, and `show_payment` gives
+    // it the fee to rank by. A chain this long does not come out right by chance.
+    let mut last = third;
+    for sat_per_vb in [20, 25, 30, 35, 40, 45] {
+        last = bump(&mut w.host, &mut w.signer, &last, rate(sat_per_vb)).unwrap();
+    }
+    assert_eq!(w.signer.one_time_keys_left(&w.keys[2]), 23);
 }
 
 /// The payment with another coin list, or with a transaction that spends its first coin twice.
@@ -681,6 +795,14 @@ fn bdk_tx_picks_the_coins_and_replaces_the_payment_with_no_wallet() {
         assert_eq!(payment.review.fee.to_sat(), priced * sat_per_vb);
         assert_eq!(payment.tx.vsize() as u64, priced + 1);
     }
+
+    // The same 2 WU with all three coins. `with_bdk_tx.rs` adds a byte per coin for `bdk_tx`, and
+    // with two coins the fee would come out the same without it.
+    let mut w = world(Policy::Stateful);
+    let to = w.pay_to();
+    let all = with_bdk_tx::pay(&mut w.watch, &mut w.signer, to, Amount::from_sat(250_000), rate(5)).unwrap();
+    assert_eq!(all.spent.len(), 3);
+    assert_eq!(all.review.fee.to_sat(), (all.tx.weight() - Weight::from_wu(2)).to_vbytes_ceil() * 5);
 }
 
 // ---- One rule for every request ----

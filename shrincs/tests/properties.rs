@@ -5,9 +5,12 @@
 mod common;
 
 use common::TestRng;
-use shrincs::hash::PkSeed;
+use shrincs::address::{WotsCGrind, WotsCPrf};
+use shrincs::hash::{h_grind, h_msg_sf, prf, PkSeed};
 use shrincs::params::*;
 use shrincs::slh_dsa::{slh_dsa_sign, slh_dsa_verify};
+use shrincs::util::base_2b;
+use shrincs::wots_c::wots_c_chain_iter;
 use shrincs::{
     shrincs_keygen, shrincs_sign, shrincs_verify, signature_kind, signature_size, Error, SignatureKind, TreeStructure,
 };
@@ -84,6 +87,20 @@ fn signature_size_range() {
     assert_eq!(signature_size(bxmss, Some(0)), signature_size(bxmss, Some((1 << 20) - 1)));
     assert_eq!(signature_size(bxmss, Some(0)), 1 + 16 + 3 + 2 + 512 + 16 * 20);
     assert_eq!(signature_size(bxmss, Some(1 << 20)), 5777);
+}
+
+/// Leaves 63 to 65 and 255 levels below the root. Deeper than 64, a leaf's index is shifted by 64
+/// bits or more on the way up, where a plain `>>` panics or wraps.
+#[test]
+fn leaves_deeper_than_64_sign_and_verify() {
+    let (sk, pk) = keypair(7, [FXMSS_SHAPE_UNBALANCED, 255]);
+    for ctr in [62, 63, 64, 254, 255] {
+        let sig = shrincs_sign(MESSAGE, b"", &sk, Some(ctr), None).unwrap();
+        assert_eq!(sig.len(), signature_size(TreeStructure::unbalanced(255), Some(ctr)), "counter {ctr}");
+        assert!(matches!(signature_kind(&sig), Some(SignatureKind::Stateful(_))), "counter {ctr}");
+        assert!(shrincs_verify(MESSAGE, &sig, b"", &pk), "counter {ctr}");
+        assert!(!shrincs_verify(MESSAGE, &flip_bit(&sig, sig.len() * 8 - 1), b"", &pk), "counter {ctr}");
+    }
 }
 
 /// A depth-zero key has no usable one-time leaf: every counter signs statelessly.
@@ -178,6 +195,46 @@ fn signatures_are_bound_to_the_whole_public_key() {
         longer.push(0);
         assert!(!shrincs_verify(MESSAGE, sig, b"", &longer));
     }
+}
+
+/// WOTS+C has no checksum. A counter is good only if the 32 digits it leads to add up to 240. This
+/// signature uses the lowest counter with another sum. It is built with the secret key and is right
+/// in every other way, so that rule alone refuses it.
+#[test]
+fn a_counter_with_the_wrong_digit_sum_never_verifies() {
+    let (sk, pk) = keypair(8, [FXMSS_SHAPE_UNBALANCED, 3]);
+    let sig = shrincs_sign(MESSAGE, b"", &sk, Some(0), None).unwrap();
+    let part = |from: usize| -> [u8; 16] { sk[from..from + 16].try_into().unwrap() };
+    let (sk_seed, pk_seed, sl_root, sf_root) = (part(0), PkSeed::new(part(32)), part(48), part(66));
+
+    // The signature: leaf height, randomizer, leaf index, counter, 32 chain values, one sibling.
+    let (height, r, index) = (sig[0], sig[1..17].try_into().unwrap(), sig[17] as u64);
+    // What the chains sign: the digest of `0x00 || len(ctx) || ctx || sl_root || message`.
+    let bound = [&[0, 0], &sl_root[..], MESSAGE].concat();
+    let digest = h_msg_sf(&r, pk_seed.as_bytes(), &sf_root, height, index, &bound);
+    let digits = |counter: u16| {
+        let hashed = h_grind(&pk_seed, &WotsCGrind { node_height: height, node_index: index }, &digest, counter);
+        base_2b(&hashed, WOTS_C_CHAIN_BITS, WOTS_C_CHAIN_COUNT)
+    };
+    let sum = |counter: u16| digits(counter).iter().sum::<u32>() as usize;
+    let counter = u16::from_be_bytes([sig[18], sig[19]]);
+    assert_eq!(sum(counter), WOTS_C_CONSTANT_SUM);
+    let wrong = (0..=u16::MAX).find(|&counter| sum(counter) != WOTS_C_CONSTANT_SUM).unwrap();
+
+    let mut forged = [&sig[..18], &wrong.to_be_bytes()[..]].concat();
+    for (chain, (digit, signed)) in digits(wrong).into_iter().zip(digits(counter)).enumerate() {
+        let chain_index = chain as u32;
+        let iter = |node, start, stop| wots_c_chain_iter(node, start, stop, &pk_seed, height, index, chain_index);
+        let adrs =
+            WotsCPrf { node_height: height, node_index: index, tree_balanced: false, tree_depth: 3, chain_index };
+        let value = iter(prf(&pk_seed, &sk_seed, &adrs), 0, digit);
+        // It ends at the same chain tip as the genuine value.
+        let genuine: [u8; 16] = sig[20 + 16 * chain..36 + 16 * chain].try_into().unwrap();
+        assert_eq!(iter(value, digit, 15), iter(genuine, signed, 15));
+        forged.extend_from_slice(&value);
+    }
+    forged.extend_from_slice(&sig[532..]);
+    assert!(!shrincs_verify(MESSAGE, &forged, b"", &pk));
 }
 
 struct Fixture {
