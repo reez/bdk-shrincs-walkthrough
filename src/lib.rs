@@ -104,7 +104,8 @@ pub fn pay(
 /// A fee bump, start to finish: check the payment ([`Payment::check`]) and the fee rate
 /// ([`wallet::check_fee_rate`]), ask the signer for the sizes again (a stateful signature grows
 /// with each use), show the payment to BDK, let BDK rebuild with each coin handed to it once more
-/// at its new size, then sign, finish and check as before.
+/// at its new size, check the fee BDK set ([`wallet::check_replacement`]), then sign, finish and
+/// check as before.
 ///
 /// The signer is asked before BDK is shown anything. It refuses a key that is not its own, so BDK
 /// is only shown a payment this signer signed.

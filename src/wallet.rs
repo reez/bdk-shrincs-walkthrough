@@ -310,8 +310,10 @@ pub fn show_payment(host: &mut Wallet, tx: &Transaction, prevouts: &[TxOut]) -> 
 /// Called by itself, it refuses the same fee rates as [`crate::bump`] ([`check_fee_rate`]), before
 /// BDK is asked.
 ///
-/// `bdk_wallet` holds a fee bump to a higher rate, and a replacement smaller than `tx` can pay
-/// less at a higher rate. One that would not pay more than `tx` did is refused as well.
+/// `bdk_wallet` holds a fee bump to a rate at least 1 sat/vB above what `tx` paid. A node asks
+/// something else ([`check_replacement`]), and BDK's replacement can miss it. One smaller than `tx`
+/// can pay less than `tx` did, and at the lowest rate BDK takes, rounding can leave one short. So
+/// the fee is checked as well. Asking again at a higher rate helps where the coins cover it.
 pub fn build_fee_bump(
     host: &mut Wallet,
     tx: &Transaction,
@@ -352,10 +354,43 @@ pub fn build_fee_bump(
         .fee_rate(fee_rate);
     let replacement = builder.finish().map_err(|e| e.to_string())?;
     let paid = host.calculate_fee(tx).map_err(|e| e.to_string())?;
-    if replacement.fee().map_err(|e| e.to_string())? <= paid {
-        return Err("the replacement would not pay more than the payment".into());
-    }
+    check_replacement(&replacement, tx, resized, paid)?;
     Ok(replacement)
+}
+
+/// A node takes a replacement only if its fee is no less than `tx` paid, with the replacement's
+/// own size paid for on top (BIP-125 rules 3 and 4). The rate for that size is the node's to set.
+/// Here it is 1 sat/vB, which is what `bdk_tx` asks, and was Bitcoin Core's default before it went
+/// to 0.1. Both fee bumps ask this before anything is signed.
+///
+/// For the size, a coin in `resized` counts at the size of its next signature. A coin left out of
+/// it counts with the witness it has in `tx`, the one BDK sets the fee for.
+pub fn check_replacement(
+    replacement: &Psbt,
+    tx: &Transaction,
+    resized: &[(Coin, usize)],
+    paid: Amount,
+) -> Result<(), String> {
+    // Two bytes say that there are witnesses, and each witness starts with a count of its items.
+    let mut weight = replacement.unsigned_tx.weight() + Weight::from_wu(2);
+    for txin in &replacement.unsigned_tx.input {
+        let coin = |(coin, _): &&(Coin, usize)| coin.outpoint == txin.previous_output;
+        let witness = match resized.iter().find(coin) {
+            Some((coin, signature_bytes)) => coin.lock.satisfaction_weight(*signature_bytes) + Weight::from_wu(1),
+            None => {
+                let old = tx.input.iter().find(|old| old.previous_output == txin.previous_output);
+                let old = old.ok_or_else(|| format!("{} is not a coin of the payment", txin.previous_output))?;
+                Weight::from_wu(old.witness.size() as u64)
+            }
+        };
+        weight += witness;
+    }
+    let for_its_size = FeeRate::BROADCAST_MIN.fee_vb(weight.to_vbytes_ceil()).ok_or("fee overflow")?;
+    let fee = replacement.fee().map_err(|e| e.to_string())?;
+    if fee.checked_sub(paid).is_none_or(|more| more < for_its_size) {
+        return Err("the replacement would not pay for its own size on top of what the payment paid".into());
+    }
+    Ok(())
 }
 
 /// Inputs signal that the payment may be replaced with a higher fee (BIP-125).

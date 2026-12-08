@@ -13,7 +13,7 @@ use bdk_tx::{
 use bdk_wallet::bitcoin::{Amount, FeeRate, ScriptBuf, TxIn, TxOut};
 
 use crate::signer::Signer;
-use crate::wallet::{check_amount, check_fee_rate, psbt_input, Coin, Lock, WatchList, REPLACEABLE};
+use crate::wallet::{check_amount, check_fee_rate, check_replacement, psbt_input, Coin, Lock, WatchList, REPLACEABLE};
 use crate::{sign_and_finish, Payment};
 
 /// Each coin with the size the signer says its next signature will have.
@@ -86,6 +86,10 @@ pub fn pay(
 /// payment, and with a wrong fee it might not pay enough to replace the first. If the coins no
 /// longer cover the fee (a lost counter makes every signature 5777 bytes), this fails. A wallet
 /// would offer its other coins as well.
+///
+/// `bdk_tx` asks of the replacement's fee what [`check_replacement`] asks, for 2 WU less than the
+/// real weight. Where that comes to a vbyte, its replacement can be a sat short, so the check is
+/// made again here for the real weight, before anything is signed.
 pub fn bump(signer: &mut Signer, payment: &Payment, fee_rate: FeeRate) -> Result<Payment, String> {
     payment.check()?;
     check_fee_rate(fee_rate)?;
@@ -110,5 +114,6 @@ pub fn bump(signer: &mut Signer, payment: &Payment, fee_rate: FeeRate) -> Result
         .into_selection(|selector| selector.select_until_target_met(), params)
         .map_err(|e| e.to_string())?;
     let unsigned = selection.create_psbt(PsbtParams::default()).map_err(|e| e.to_string())?;
+    check_replacement(&unsigned, &payment.tx, &resized, payment.review.fee)?;
     sign_and_finish(unsigned, resized, payment.change.clone(), signer)
 }
