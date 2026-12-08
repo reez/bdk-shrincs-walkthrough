@@ -18,6 +18,7 @@ use bdk_wallet::bitcoin::taproot::{ControlBlock, LeafVersion, TapLeafHash};
 use bdk_wallet::bitcoin::transaction::Version;
 use bdk_wallet::bitcoin::{
     absolute, Amount, BlockHash, FeeRate, Network, OutPoint, Psbt, ScriptBuf, Transaction, TxIn, TxOut, Txid, Weight,
+    Witness,
 };
 use bdk_wallet::chain::{BlockId, ConfirmationBlockTime};
 use bdk_wallet::{KeychainKind, Update, Wallet};
@@ -679,5 +680,189 @@ fn bdk_tx_picks_the_coins_and_replaces_the_payment_with_no_wallet() {
         let priced = (payment.tx.weight() - Weight::from_wu(2)).to_vbytes_ceil();
         assert_eq!(payment.review.fee.to_sat(), priced * sat_per_vb);
         assert_eq!(payment.tx.vsize() as u64, priced + 1);
+    }
+}
+
+// ---- One rule for every request ----
+
+fn key_and_leaf(lock: &Lock) -> Vec<u8> {
+    let leaf_hash = TapLeafHash::from_script(&lock.leaf_script, lock.control_block.leaf_version);
+    [&lock.key[..], leaf_hash.as_ref()].concat()
+}
+
+/// Files the second input's key field under a changed key.
+fn rename(request: &mut Psbt, change: impl FnOnce(&mut Vec<u8>)) {
+    let fields = &mut request.inputs[1].proprietary;
+    let (mut named, size) = fields.pop_first().unwrap();
+    change(&mut named.key);
+    fields.insert(named, size);
+}
+
+/// Makes the second input a coin of `key`: previous output, leaf and key field all agree.
+fn relock(request: &mut Psbt, key: &[u8; 48]) {
+    let lock = Lock::for_key(key);
+    let leaf = (lock.leaf_script.clone(), lock.control_block.leaf_version);
+    request.inputs[1].witness_utxo.as_mut().unwrap().script_pubkey = lock.script_pubkey.clone();
+    request.inputs[1].tap_scripts = [(lock.control_block.clone(), leaf)].into();
+    rename(request, |named| *named = key_and_leaf(&lock));
+}
+
+/// Puts the second input's leaf under a control block that is not the coin's and sorts before it:
+/// even parity and internal key 1. `also` keeps the real entry next to it.
+fn move_leaf(request: &mut Psbt, also: bool) {
+    let leaves = &mut request.inputs[1].tap_scripts;
+    let (real, leaf) = leaves.pop_first().unwrap();
+    let mut other = [0; 33];
+    (other[0], other[32]) = (0xC2, 1);
+    leaves.insert(ControlBlock::decode(&other).unwrap(), leaf.clone());
+    if also {
+        leaves.insert(real, leaf);
+    }
+}
+
+/// Bends a request the wallet built, in one place. Input bends go to the second input. By then the
+/// signer has checked the first, so a signer that signed as it went would have used a key. The key
+/// is one of the signer's, for a coin the payment does not spend.
+type Bend = fn(&mut Psbt, &[u8; 48]);
+
+/// The rule the signer, `finish` and `check_spend` keep between them. A request is either refused,
+/// and then no one-time key is used, or signed, and then the answer finishes into the transaction
+/// the signer was shown, the spend is valid, and the signer showed every payment the transaction
+/// makes, adding up with change and fee to what is spent.
+///
+/// Valid means `check_spend` passes on the previous outputs the request gave. A request that lies
+/// about an amount is signed all the same, and only a node would notice.
+///
+/// Each row is a request, why the signer refuses it (`None`: it signs), and how the request is bent.
+#[test]
+fn any_request_is_refused_at_no_cost_or_signed_into_a_valid_spend() {
+    let rows: [(&str, Option<&str>, Bend); 31] = [
+        ("nothing bent", None, |_, _| {}),
+        ("an input names no key", Some("input 1 names no key"), |r, _| r.inputs[1].proprietary.clear()),
+        ("an input names two keys", Some("input 1 names more than one key"), |r, spare| {
+            let second = demo_field(psbt::IN_KEY_AND_SIZE, key_and_leaf(&Lock::for_key(spare)));
+            drop(r.inputs[1].proprietary.insert(second, vec![0; 4]))
+        }),
+        (
+            "an input names a key that is not its coin's",
+            Some("input 1 is not locked to the key it names"),
+            |r, spare| rename(r, |named| *named = key_and_leaf(&Lock::for_key(spare))),
+        ),
+        ("an input names its key with another leaf", Some("input 1 is not locked to the key it names"), |r, _| {
+            rename(r, |named| named[79] ^= 1)
+        }),
+        (
+            "an input names its key with a byte after the leaf",
+            Some("input 1 is not locked to the key it names"),
+            |r, _| rename(r, |named| named.push(0)),
+        ),
+        ("an input names a key that is too short", Some("bad key in an input"), |r, _| {
+            rename(r, |named| named.truncate(47))
+        }),
+        ("an input is a coin of another signer", Some("signer refused: UnknownKey"), |r, _| relock(r, &[9; 48])),
+        ("the size is a guess", Some("signer refused: SizeChanged"), |r, _| {
+            r.inputs[1].proprietary.values_mut().for_each(|size| size[0] ^= 1)
+        }),
+        ("the size is not four bytes", Some("bad size in an input"), |r, _| {
+            r.inputs[1].proprietary.values_mut().for_each(|size| size.push(0))
+        }),
+        ("another sighash type", Some("input 1 asks for sighash type"), |r, _| {
+            r.inputs[1].sighash_type = Some(TapSighashType::All.into())
+        }),
+        ("no leaf script", Some("input 1 comes without its leaf script"), |r, _| r.inputs[1].tap_scripts.clear()),
+        ("the leaf under another control block", Some("input 1 comes without its leaf script"), |r, _| {
+            move_leaf(r, false)
+        }),
+        ("a second leaf entry that sorts first", None, |r, _| move_leaf(r, true)),
+        ("the leaf as version 0xC0", Some("input 1 comes without its leaf script"), |r, _| {
+            r.inputs[1].tap_scripts.values_mut().for_each(|leaf| leaf.1 = LeafVersion::TapScript)
+        }),
+        ("signature fields already there, before and after the real one", None, |r, _| {
+            for stray in [vec![], vec![0xff; 80]] {
+                r.inputs[1].proprietary.insert(demo_field(psbt::IN_SIGNATURE, stray), vec![0; 548]);
+            }
+        }),
+        ("a scriptSig already there", None, |r, _| {
+            r.inputs[1].final_script_sig = Some(ScriptBuf::from_bytes(vec![0x51]))
+        }),
+        ("a witness already there", None, |r, _| r.inputs[1].final_script_witness = Some(Witness::from_slice(&[[1]]))),
+        ("no previous output", Some("an input has no previous output"), |r, _| r.inputs[1].witness_utxo = None),
+        ("previous outputs too large to add up", Some("the amounts overflow"), |r, _| {
+            r.inputs.iter_mut().for_each(|input| input.witness_utxo.as_mut().unwrap().value = Amount::MAX)
+        }),
+        ("outputs too large to add up", Some("the amounts overflow"), |r, _| {
+            r.unsigned_tx.output.iter_mut().for_each(|txout| txout.value = Amount::MAX)
+        }),
+        ("a previous output said to be worth a sat more", None, |r, _| {
+            r.inputs[1].witness_utxo.as_mut().unwrap().value += Amount::from_sat(1)
+        }),
+        ("a previous output locked to another key", Some("input 1 is not locked to the key it names"), |r, spare| {
+            r.inputs[1].witness_utxo.as_mut().unwrap().script_pubkey = Lock::for_key(spare).script_pubkey
+        }),
+        ("the same coin twice", Some("input 1 spends a second coin of the same key"), |r, _| {
+            (r.unsigned_tx.input[1], r.inputs[1]) = (r.unsigned_tx.input[0].clone(), r.inputs[0].clone())
+        }),
+        ("an output worth more than the inputs", Some("the outputs exceed the inputs"), |r, _| {
+            r.unsigned_tx.output[0].value = Amount::from_sat(400_000)
+        }),
+        // The words are rust-bitcoin's.
+        ("an output that is no address", Some("witness program"), |r, _| {
+            r.unsigned_tx.output[0].script_pubkey = ScriptBuf::new()
+        }),
+        ("change said to pay another signer's key", Some("an output claims to be change"), |r, _| {
+            r.outputs.iter_mut().for_each(|output| output.proprietary.values_mut().for_each(|key| *key = vec![9; 48]))
+        }),
+        ("every output said to be change", Some("an output claims to be change"), |r, spare| {
+            r.outputs
+                .iter_mut()
+                .for_each(|o| drop(o.proprietary.insert(demo_field(psbt::OUT_KEY, vec![]), spare.to_vec())))
+        }),
+        ("a change key with a byte after it", Some("bad key in an output"), |r, _| {
+            r.outputs.iter_mut().for_each(|output| output.proprietary.values_mut().for_each(|key| key.push(0)))
+        }),
+        ("change that is not marked", None, |r, _| r.outputs.iter_mut().for_each(|output| output.proprietary.clear())),
+        ("change in two outputs", None, |r, _| {
+            let (change, marked) = (r.unsigned_tx.output[1].clone(), r.outputs[1].clone());
+            r.unsigned_tx.output[0].value -= change.value;
+            r.unsigned_tx.output.push(change);
+            r.outputs.push(marked);
+        }),
+    ];
+    let mut w = world(Policy::Stateful);
+    let change = w.watch.add(&w.signer.new_key());
+    let spare = w.keys[0];
+    let left = |w: &World| (w.keys_left(), w.signer.one_time_keys_left(&change.key));
+    for (bent, refused, bend) in rows {
+        // A fresh request every time, since a signed one moves the sizes on.
+        let candidates = w.candidates();
+        let (unsigned, spent) = w.build(&candidates, &change);
+        let mut request = Psbt::deserialize(&psbt::request(unsigned, &spent, &change)).unwrap();
+        bend(&mut request, &spare);
+        let before = left(&w);
+        match (psbt::review_and_sign(&request.serialize(), &mut w.signer), refused) {
+            (Err(refusal), Some(reason)) => {
+                assert!(refusal.contains(reason), "{bent}: {refusal}");
+                assert_eq!(left(&w), before, "{bent}: refused, but a one-time key is gone");
+            }
+            (Ok((response, review)), None) => {
+                let (tx, prevouts) = psbt::finish(&response).unwrap_or_else(|e| panic!("{bent}: signed, but {e}"));
+                check_spend(&tx, &prevouts).unwrap_or_else(|e| panic!("{bent}: signed, but {e}"));
+                assert_eq!(tx.compute_txid(), request.unsigned_tx.compute_txid(), "{bent}: another transaction");
+                // Every output that is not marked as change is shown as a payment to its own address.
+                let marked = demo_field(psbt::OUT_KEY, vec![]);
+                let unmarked =
+                    tx.output.iter().zip(&request.outputs).filter(|(_, o)| !o.proprietary.contains_key(&marked));
+                let paid: Vec<_> = unmarked.map(|(txout, _)| (txout.script_pubkey.clone(), txout.value)).collect();
+                let shown: Vec<_> = review.payments.iter().map(|(to, amount)| (to.script_pubkey(), *amount)).collect();
+                assert_eq!(shown, paid, "{bent}: the review shows other payments");
+                let total = shown.iter().map(|(_, amount)| *amount).sum::<Amount>() + review.change + review.fee;
+                assert_eq!(
+                    total,
+                    prevouts.iter().map(|prevout| prevout.value).sum(),
+                    "{bent}: the review does not add up"
+                );
+            }
+            (answer, _) => panic!("{bent}: {:?}", answer.map(|(_, review)| review)),
+        }
     }
 }
