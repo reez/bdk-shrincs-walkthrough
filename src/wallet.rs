@@ -363,6 +363,10 @@ pub fn build_fee_bump(
 /// Here it is 1 sat/vB, which is what `bdk_tx` asks, and was Bitcoin Core's default before it went
 /// to 0.1. Both fee bumps ask this before anything is signed.
 ///
+/// Bitcoin Core asks for a higher fee rate as well, each by its virtual size. A replacement larger
+/// than `tx`, as one with stateful signatures is, can pay for its size and still not pay a higher
+/// rate. So the two rates are compared too.
+///
 /// For the size, a coin in `resized` counts at the size of its next signature. A coin left out of
 /// it counts with the witness it has in `tx`, the one BDK sets the fee for.
 pub fn check_replacement(
@@ -389,6 +393,11 @@ pub fn check_replacement(
     let fee = replacement.fee().map_err(|e| e.to_string())?;
     if fee.checked_sub(paid).is_none_or(|more| more < for_its_size) {
         return Err("the replacement would not pay for its own size on top of what the payment paid".into());
+    }
+    // Fee by vbytes, for each of the two, compared without dividing.
+    let rate_by = |fee: Amount, vbytes: u64| u128::from(fee.to_sat()) * u128::from(vbytes);
+    if rate_by(fee, tx.vsize() as u64) <= rate_by(paid, weight.to_vbytes_ceil()) {
+        return Err("the replacement would not pay a higher fee rate than the payment".into());
     }
     Ok(())
 }

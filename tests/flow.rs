@@ -1380,6 +1380,44 @@ fn a_replacement_is_held_to_the_size_it_is_signed_at() {
     }
 }
 
+/// Bitcoin Core asks one thing more of a replacement, a higher fee rate than the payment's, each by
+/// its virtual size. A replacement that is larger than its payment can pay for its own size on top
+/// and still not pay a higher rate, so [`check_replacement`] compares the two.
+///
+/// The replacement here is 514 vB, of a payment of 506 vB, and its fee is set by hand to 90 sat/vB.
+/// Each row is what the payment paid, and whether its replacement is refused (`None`: it is not).
+/// Every row leaves the replacement its 514 sats on top.
+#[test]
+fn a_replacement_pays_a_higher_fee_rate_than_its_payment_or_is_refused() {
+    let not_higher = Some("the replacement would not pay a higher fee rate than the payment");
+    let mut w = world(Policy::Stateful);
+    let first = w.pay("with a wallet", PAY).unwrap();
+    show_payment(&mut w.host, &first.tx, &first.prevouts).unwrap();
+    let next = |(coin, _): &(Coin, usize)| (coin.clone(), w.signer.next_signature_size(&coin.lock.key).unwrap());
+    let resized: Vec<_> = first.spent.iter().map(next).collect();
+    let mut replacement = build_fee_bump(&mut w.host, &first.tx, &resized, &first.change, rate(90)).unwrap();
+    // BDK set a few sats less than 90 sat/vB of the 514 vB. The rest comes out of the change.
+    let fee = Amount::from_sat(514 * 90);
+    let more = fee - replacement.fee().unwrap();
+    let is_change = |txout: &&mut TxOut| txout.script_pubkey == first.change.script_pubkey;
+    replacement.unsigned_tx.output.iter_mut().find(is_change).unwrap().value -= more;
+    assert_eq!((first.tx.vsize(), replacement.fee().unwrap()), (506, fee));
+    let signed = w.sign(replacement.clone(), resized.clone(), first.change.clone());
+    assert_eq!(signed.tx.vsize(), 514);
+
+    let rows = [
+        ("a sat less than 90 sat/vB", 506 * 90 - 1, None),
+        ("90 sat/vB", 506 * 90, not_higher),
+        ("a sat more than 90 sat/vB", 506 * 90 + 1, not_higher),
+        ("all but the replacement's own size", 514 * 90 - 514, not_higher),
+    ];
+    for (what, paid, refused) in rows {
+        assert!(paid + 514 <= fee.to_sat(), "{what}");
+        let answer = check_replacement(&replacement, &first.tx, &resized, Amount::from_sat(paid));
+        assert_eq!(answer.err().as_deref(), refused, "a payment that paid {what}");
+    }
+}
+
 // ---- The same payment with bdk_tx ----
 
 #[test]
