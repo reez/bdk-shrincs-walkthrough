@@ -13,7 +13,7 @@ use bdk_tx::{
 use bdk_wallet::bitcoin::{Amount, FeeRate, ScriptBuf, TxIn, TxOut};
 
 use crate::signer::Signer;
-use crate::wallet::{psbt_input, Coin, Lock, WatchList, REPLACEABLE};
+use crate::wallet::{check_amount, check_fee_rate, psbt_input, Coin, Lock, WatchList, REPLACEABLE};
 use crate::{sign_and_finish, Payment};
 
 /// Each coin with the size the signer says its next signature will have.
@@ -50,7 +50,8 @@ fn change_script(signer: &Signer, change: &Lock) -> Result<ChangeScript, String>
     Ok(ChangeScript::from_script(change.script_pubkey.clone(), change.satisfaction_weight(size)))
 }
 
-/// [`crate::pay`] without the `Wallet`: `bdk_tx` picks the coins and builds the payment.
+/// [`crate::pay`] without the `Wallet`: `bdk_tx` picks the coins and builds the payment. The fee
+/// rate and the amount are checked first, as there.
 pub fn pay(
     watch: &mut WatchList,
     signer: &mut Signer,
@@ -58,6 +59,8 @@ pub fn pay(
     amount: Amount,
     fee_rate: FeeRate,
 ) -> Result<Payment, String> {
+    check_fee_rate(fee_rate)?;
+    check_amount(amount)?;
     let payment = output(pay_to, amount)?;
     let candidates = sized(signer, watch.coins())?;
     let change = watch.add(&signer.new_key());
@@ -79,11 +82,13 @@ pub fn pay(
 /// that payment's weight and fee, and handed the same coins at the sizes the signer answers now.
 ///
 /// Limit: only the same coins. `bdk_tx` goes by what it is told, so [`Payment::check`] comes
-/// first. With a wrong coin list the result would be a second payment, and with a wrong fee it
-/// might not pay enough to replace the first. If the coins no longer cover the fee (a lost counter
-/// makes every signature 5777 bytes), this fails. A wallet would offer its other coins as well.
+/// first, and [`check_fee_rate`] after it. With a wrong coin list the result would be a second
+/// payment, and with a wrong fee it might not pay enough to replace the first. If the coins no
+/// longer cover the fee (a lost counter makes every signature 5777 bytes), this fails. A wallet
+/// would offer its other coins as well.
 pub fn bump(signer: &mut Signer, payment: &Payment, fee_rate: FeeRate) -> Result<Payment, String> {
     payment.check()?;
+    check_fee_rate(fee_rate)?;
     // `bdk_wallet` refuses a rate less than 1 sat/vB above what the payment paid. `bdk_tx` would
     // build the replacement anyway.
     let paid = payment.review.fee / payment.tx.weight();

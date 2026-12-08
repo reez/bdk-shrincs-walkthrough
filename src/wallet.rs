@@ -169,6 +169,37 @@ impl WatchList {
     }
 }
 
+/// An amount a payment can have. More than 21 million bitcoin is refused. With a wallet, an amount
+/// near the end of a `u64` and its fee on top run past that end, which is a panic.
+pub fn check_amount(amount: Amount) -> Result<(), String> {
+    if amount > Amount::MAX_MONEY {
+        return Err("the payment is worth more than 21 million bitcoin".into());
+    }
+    Ok(())
+}
+
+/// Refuses a fee rate of zero, and one at which a block's weight would cost more than 21 million
+/// bitcoin. Both the payment and its fee bump ask this before BDK or `bdk_tx` is handed the rate.
+///
+/// At a rate of zero `bdk_coin_select 0.4.1`, which `bdk_tx` picks coins with, fails an assertion
+/// for some amounts (299 sats from this demo's coins is one). A payment that BDK or `bdk_tx` does
+/// build at that rate pays nothing for its size. Up to the other bound, the fee of anything that
+/// fits in a block is an amount of bitcoin there can be. Far above it `bdk_wallet 3.2.1` multiplies
+/// past the end of a `u64`, and `bdk_tx 0.2.0` can build a payment that pays no fee.
+///
+/// Limit: a rate in between is not judged, however low. What a node passes on is the node's to set.
+/// And `bdk_coin_select` works fees out in `f32`, so with coins far larger than this demo's the
+/// same assertion can fail at a rate allowed here.
+pub fn check_fee_rate(fee_rate: FeeRate) -> Result<(), String> {
+    if fee_rate == FeeRate::ZERO {
+        return Err("the fee rate is zero".into());
+    }
+    if fee_rate.fee_wu(Weight::MAX_BLOCK).is_none_or(|fee| fee > Amount::MAX_MONEY) {
+        return Err("a block at this fee rate would cost more than 21 million bitcoin".into());
+    }
+    Ok(())
+}
+
 /// Builds a payment from SHRINCS coins with BDK.
 ///
 /// `candidates` pairs every spendable coin with the size its signature would have, as answered by
@@ -178,6 +209,9 @@ impl WatchList {
 /// Two `bdk_wallet` limits show here: the wallet cannot own these coins, so they go in through
 /// the experimental `add_foreign_utxo`; and `TxBuilder` does not choose among foreign coins, so
 /// selection is a separate call.
+///
+/// Called by itself, it refuses the same fee rates and amounts as [`crate::pay`]
+/// ([`check_fee_rate`], [`check_amount`]).
 pub fn build_payment(
     host: &mut Wallet,
     candidates: &[(Coin, usize)],
@@ -186,6 +220,8 @@ pub fn build_payment(
     change: &Lock,
     fee_rate: FeeRate,
 ) -> Result<(Psbt, Vec<(Coin, usize)>), String> {
+    check_fee_rate(fee_rate)?;
+    check_amount(amount)?;
     let weighted = |(coin, signature_bytes): &(Coin, usize)| WeightedUtxo {
         satisfaction_weight: coin.lock.satisfaction_weight(*signature_bytes),
         utxo: Utxo::Foreign { outpoint: coin.outpoint, sequence: REPLACEABLE, psbt_input: Box::new(psbt_input(coin)) },
@@ -271,6 +307,9 @@ pub fn show_payment(host: &mut Wallet, tx: &Transaction, prevouts: &[TxOut]) -> 
 /// from adding one of the host wallet's own coins, which the signer cannot sign for. If the coins
 /// no longer cover the fee, this fails before anything is signed.
 ///
+/// Called by itself, it refuses the same fee rates as [`crate::bump`] ([`check_fee_rate`]), before
+/// BDK is asked.
+///
 /// `bdk_wallet` holds a fee bump to a higher rate, and a replacement smaller than `tx` can pay
 /// less at a higher rate. One that would not pay more than `tx` did is refused as well.
 pub fn build_fee_bump(
@@ -280,6 +319,7 @@ pub fn build_fee_bump(
     change: &Lock,
     fee_rate: FeeRate,
 ) -> Result<Psbt, String> {
+    check_fee_rate(fee_rate)?;
     let of_payment = |coin: &Coin| {
         let spent_by_tx = tx.input.iter().any(|txin| txin.previous_output == coin.outpoint);
         spent_by_tx && host.tx_graph().get_txout(coin.outpoint) == Some(&coin.txout)

@@ -106,10 +106,15 @@ impl World {
 
     /// The same, to any script.
     fn pay_script(&mut self, way: &str, to: ScriptBuf, amount: Amount) -> Result<Payment, String> {
+        self.pay_at(way, to, amount, rate(5))
+    }
+
+    /// The same, at any fee rate.
+    fn pay_at(&mut self, way: &str, to: ScriptBuf, amount: Amount, fee_rate: FeeRate) -> Result<Payment, String> {
         match way {
-            "with bdk_tx" => with_bdk_tx::pay(&mut self.watch, &mut self.signer, to, amount, rate(5)),
+            "with bdk_tx" => with_bdk_tx::pay(&mut self.watch, &mut self.signer, to, amount, fee_rate),
             "with a wallet" | "with a wallet shown the payment before" => {
-                pay(&mut self.host, &mut self.watch, &mut self.signer, to, amount, rate(5))
+                pay(&mut self.host, &mut self.watch, &mut self.signer, to, amount, fee_rate)
             }
             _ => panic!("no such way: {way}"),
         }
@@ -1212,6 +1217,14 @@ fn bdk_tx_picks_the_coins_and_replaces_the_payment_with_no_wallet() {
     let all = with_bdk_tx::pay(&mut w.watch, &mut w.signer, to, Amount::from_sat(250_000), rate(5)).unwrap();
     assert_eq!(all.spent.len(), 3);
     assert_eq!(all.review.fee.to_sat(), (all.tx.weight() - Weight::from_wu(2)).to_vbytes_ceil() * 5);
+
+    // bdk_tx 0.2.0 also works the fee out in `f32`. At some rates that leaves it a sat under the rate
+    // for those 2 WU less.
+    let mut w = world(Policy::Stateful);
+    let (to, fee_rate) = (w.pay_to(), FeeRate::from_sat_per_kwu(64_046));
+    let short = with_bdk_tx::pay(&mut w.watch, &mut w.signer, to, Amount::from_sat(131_643), fee_rate).unwrap();
+    let asked = fee_rate.fee_wu(short.tx.weight() - Weight::from_wu(2)).unwrap();
+    assert_eq!((short.review.fee.to_sat(), asked.to_sat()), (118_357, 118_358));
 }
 
 /// What `bdk_wallet` refuses to build, the `bdk_tx` path refuses as well, and no one-time key is
@@ -1282,6 +1295,181 @@ fn the_bdk_tx_path_refuses_what_the_wallet_refuses() {
                 }
                 (Ok(_), None) => {}
                 (answer, _) => panic!("{what}, {way}: {:?}", answer.map(|payment| payment.review)),
+            }
+        }
+    }
+}
+
+/// The rule for the numbers a caller hands in. A fee rate of zero, a fee rate at which a block
+/// would cost more than 21 million bitcoin, and an amount above 21 million bitcoin are refused
+/// before the signer, BDK or `bdk_tx` is asked anything, in the same words on both paths. So no key
+/// is made for the change, BDK is not shown the payment, and no one-time key is used. A fee bump
+/// checks its payment first, so a payment it refuses is refused for itself, whatever the rate.
+///
+/// Any other number gets past these checks. The payment or the fee bump is then refused for
+/// another reason and no one-time key is used, or it is signed into a valid spend that pays at
+/// least the rate asked for. With `bdk_tx` that is the rate for 2 WU less than the real weight, to
+/// within a sat (both as above).
+///
+/// Each row is an amount in sats, a fee rate in sats per 1000 weight units, and why they are
+/// refused (`None`: they get past the checks). Every row is asked as a payment. A row that pays
+/// 200,000 sats is also the rate of a fee bump, of a payment of 200,000 sats at 5 sat/vB. Then the
+/// refused rows are asked of a signer that does not have the coins' keys, of a fee bump whose
+/// payment is refused, and of the wallet's two builders by themselves.
+#[test]
+fn any_amount_and_fee_rate_is_refused_at_no_cost_or_paid_at_that_rate() {
+    let zero = Some("the fee rate is zero");
+    let too_high = Some("a block at this fee rate would cost more than 21 million bitcoin");
+    let too_much = Some("the payment is worth more than 21 million bitcoin");
+    let money = Amount::MAX_MONEY.to_sat();
+    // The rate at which a block's weight costs 21 million bitcoin.
+    let block = money / (Weight::MAX_BLOCK.to_wu() / 1000);
+    let rows = [
+        ("a fee rate of zero", 200_000, 0, zero),
+        // For this amount `bdk_coin_select 0.4.1` failed an assertion.
+        ("a fee rate of zero, paying 299 sats", 299, 0, zero),
+        // Below the dust limit as well. The number is answered first, on both paths.
+        ("a fee rate of zero, paying 100 sats", 100, 0, zero),
+        ("the lowest fee rate above zero", 200_000, 1, None),
+        ("a fee rate of 10 sat/vB", 200_000, 2500, None),
+        // `bdk_tx 0.2.0` pays 118,357 sats here, and the rate for 2 WU less asks 118,358.
+        ("a fee rate at which `bdk_tx` comes out a sat short", 131_643, 64_046, None),
+        ("a fee rate at which a block costs 21 million bitcoin", 200_000, block, None),
+        ("a fee rate a step above that", 200_000, block + 1, too_high),
+        // `bdk_wallet 3.2.1` multiplied this rate by a weight past the end of a `u64`.
+        ("a fee rate of 2^53", 200_000, 1 << 53, too_high),
+        ("a fee rate of 2^62", 200_000, 1 << 62, too_high),
+        // `bdk_tx 0.2.0` built this one, and it paid no fee.
+        ("a fee rate of 2^62, paying all the coins hold", 310_000, 1 << 62, too_high),
+        ("the highest fee rate there is", 200_000, u64::MAX, too_high),
+        ("an amount of 21 million bitcoin", money, 1250, None),
+        ("an amount a sat above 21 million bitcoin", money + 1, 1250, too_much),
+        // With a wallet, this one with its fee on top ran past the end of a `u64` and panicked, and so
+        // did the next. `bdk_tx` refused both.
+        ("an amount a thousand sats short of the highest there is", u64::MAX - 1_000, 1250, too_much),
+        ("the highest amount there is", u64::MAX, 1250, too_much),
+        ("the highest amount there is, at a fee rate of zero", u64::MAX, 0, zero),
+    ];
+    let ours = [zero, too_high, too_much].map(Option::unwrap);
+    // The key a signer hands out next in a new world. A payment asks for it, for its change.
+    let next_key = world(Policy::Stateful).signer.new_key();
+    for way in ["with a wallet", "with bdk_tx"] {
+        // What one answer has to be. Says whether the numbers got past the checks.
+        let answered = |w: &World, before: Vec<u128>, run: String, answer: Result<Payment, String>, row| {
+            let (amount, fee_rate, refused): (u64, FeeRate, Option<&str>) = row;
+            match (answer, refused) {
+                (Err(refusal), Some(reason)) => {
+                    assert_eq!(refusal, reason, "{run}");
+                    assert_eq!(w.keys_left(), before, "{run}: refused, but a one-time key is gone");
+                    false
+                }
+                (Err(refusal), None) => {
+                    assert!(!ours.contains(&refusal.as_str()), "{run}: {refusal}");
+                    assert_eq!(w.keys_left(), before, "{run}: refused, but a one-time key is gone");
+                    true
+                }
+                (Ok(payment), None) => {
+                    let fee = check_spend(&payment.tx, &payment.prevouts).unwrap_or_else(|e| panic!("{run}: {e}"));
+                    let weight = payment.tx.weight();
+                    let (asked, short) = match way {
+                        "with bdk_tx" => (fee_rate.fee_wu(weight - Weight::from_wu(2)), Amount::from_sat(1)),
+                        _ => (fee_rate.fee_wu(weight), Amount::ZERO),
+                    };
+                    let asked = asked.unwrap();
+                    assert!(fee + short >= asked, "{run}: pays {fee}, and {asked} was asked for");
+                    assert_eq!(payment.review.payments[0].1, Amount::from_sat(amount), "{run}");
+                    true
+                }
+                (Ok(_), Some(reason)) => panic!("{run}: went through, and should be refused: {reason}"),
+            }
+        };
+        let paid_before = || {
+            let mut w = world(Policy::Stateful);
+            let first = w.pay(way, PAY).unwrap();
+            (w, first)
+        };
+        // A refusal for a number changes nothing, and each of them checks that. So the rows share a
+        // world, and a payment to bump, until a row gets past the checks.
+        let mut paying = world(Policy::Stateful);
+        let mut bumping = paid_before();
+        for (number, amount, sat_per_kwu, refused) in rows {
+            let fee_rate = FeeRate::from_sat_per_kwu(sat_per_kwu);
+            let row = (amount, fee_rate, refused);
+
+            let run = format!("{number}, paid {way}");
+            let before = paying.keys_left();
+            let answer = paying.pay_at(way, paying.pay_to(), Amount::from_sat(amount), fee_rate);
+            if answered(&paying, before, run.clone(), answer, row) {
+                paying = world(Policy::Stateful);
+            } else {
+                assert!(!paying.signer.has_key(&next_key), "{run}: refused, but a key was made for the change");
+            }
+
+            if Amount::from_sat(amount) == PAY {
+                let run = format!("{number}, in a fee bump {way}");
+                let (w, first) = &mut bumping;
+                let before = w.keys_left();
+                let answer = w.bump(way, first, fee_rate);
+                if answered(w, before, run.clone(), answer, row) {
+                    bumping = paid_before();
+                } else {
+                    let shown = w.host.tx_graph().get_tx(first.tx.compute_txid()).is_some();
+                    assert!(!shown, "{run}: refused, but BDK was shown the payment");
+                }
+            }
+        }
+    }
+
+    let mut w = world(Policy::Stateful);
+    let first = w.pay("with a wallet", PAY).unwrap();
+    let to = w.pay_to();
+    let refused_rows = rows.into_iter().filter_map(|(number, amount, sat_per_kwu, refused)| {
+        Some((number, Amount::from_sat(amount), FeeRate::from_sat_per_kwu(sat_per_kwu), refused?))
+    });
+    let refused_rows: Vec<_> = refused_rows.collect();
+
+    // The numbers come before the signer. One that does not have the coins' keys answers
+    // "UnknownKey" when it is asked a size, as the last row here shows, and each refused row is
+    // refused before that.
+    let mut stranger = Signer::new([0x43; 32], Policy::Stateful);
+    let asks_the_signer = ("a fee rate of 10 sat/vB", PAY, rate(10), "UnknownKey");
+    for (number, amount, fee_rate, reason) in refused_rows.iter().cloned().chain([asks_the_signer]) {
+        let mut answers = vec![
+            ("paid with a wallet", pay(&mut w.host, &mut w.watch, &mut stranger, to.clone(), amount, fee_rate)),
+            ("paid with bdk_tx", with_bdk_tx::pay(&mut w.watch, &mut stranger, to.clone(), amount, fee_rate)),
+        ];
+        if amount == PAY {
+            answers.push(("in a fee bump with a wallet", bump(&mut w.host, &mut stranger, &first, fee_rate)));
+            answers.push(("in a fee bump with bdk_tx", with_bdk_tx::bump(&mut stranger, &first, fee_rate)));
+        }
+        for (how, answer) in answers {
+            assert_eq!(answer.err().as_deref(), Some(reason), "{number}, {how}, by a signer without the keys");
+        }
+    }
+
+    // A fee bump checks its payment first. This one's fee is not the one it says.
+    let wrong = bent(copy(&first), "a fee said to be a sat more", &first.spent[0].0);
+    let not_the_fee = Some("the payment's fee is not what its transaction pays");
+    for (number, _, fee_rate, _) in refused_rows.iter().filter(|row| row.1 == PAY) {
+        for way in ["with a wallet", "with bdk_tx"] {
+            let refusal = w.bump(way, &wrong, *fee_rate).err();
+            assert_eq!(refusal.as_deref(), not_the_fee, "{number}, in a fee bump {way} of a payment that is refused");
+        }
+    }
+
+    // The wallet's two builders, each by itself. The fee bump is built before BDK is shown the
+    // payment and after: a refused rate is refused before BDK is asked.
+    let candidates = w.candidates();
+    for shown in [false, true] {
+        if shown {
+            show_payment(&mut w.host, &first.tx, &first.prevouts).unwrap();
+        }
+        for (number, amount, fee_rate, reason) in &refused_rows {
+            let built = build_payment(&mut w.host, &candidates, to.clone(), *amount, &first.change, *fee_rate);
+            assert_eq!(built.err().as_deref(), Some(*reason), "{number}, built by itself");
+            if *amount == PAY {
+                let built = build_fee_bump(&mut w.host, &first.tx, &first.spent, &first.change, *fee_rate);
+                assert_eq!(built.err().as_deref(), Some(*reason), "{number}, in a fee bump built by itself");
             }
         }
     }

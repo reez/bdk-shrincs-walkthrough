@@ -77,6 +77,9 @@ impl Payment {
 
 /// The whole spend, start to finish: ask the signer for sizes, let BDK pick coins and build,
 /// send the PSBT to the signer, put the signatures in, check the result.
+///
+/// The fee rate and the amount are checked before anything else ([`wallet::check_fee_rate`],
+/// [`wallet::check_amount`]).
 pub fn pay(
     host: &mut Wallet,
     watch: &mut wallet::WatchList,
@@ -85,6 +88,8 @@ pub fn pay(
     amount: Amount,
     fee_rate: FeeRate,
 ) -> Result<Payment, String> {
+    wallet::check_fee_rate(fee_rate)?;
+    wallet::check_amount(amount)?;
     // Read-only: asking about a coin the wallet ends up not spending costs nothing.
     let mut candidates = Vec::new();
     for coin in watch.coins() {
@@ -96,9 +101,10 @@ pub fn pay(
     sign_and_finish(unsigned, spent, change, signer)
 }
 
-/// A fee bump, start to finish: check the payment ([`Payment::check`]), ask the signer for the
-/// sizes again (a stateful signature grows with each use), show the payment to BDK, let BDK rebuild
-/// with each coin handed to it once more at its new size, then sign, finish and check as before.
+/// A fee bump, start to finish: check the payment ([`Payment::check`]) and the fee rate
+/// ([`wallet::check_fee_rate`]), ask the signer for the sizes again (a stateful signature grows
+/// with each use), show the payment to BDK, let BDK rebuild with each coin handed to it once more
+/// at its new size, then sign, finish and check as before.
 ///
 /// The signer is asked before BDK is shown anything. It refuses a key that is not its own, so BDK
 /// is only shown a payment this signer signed.
@@ -109,6 +115,7 @@ pub fn bump(
     fee_rate: FeeRate,
 ) -> Result<Payment, String> {
     payment.check()?;
+    wallet::check_fee_rate(fee_rate)?;
     let mut resized = Vec::new();
     for (coin, _) in &payment.spent {
         let size = signer.next_signature_size(&coin.lock.key).map_err(|refused| format!("{refused:?}"))?;

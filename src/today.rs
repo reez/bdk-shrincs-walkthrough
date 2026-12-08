@@ -45,7 +45,8 @@ pub fn finalize(signed: &[u8]) -> Result<(), String> {
 
 /// `bdk_wallet`: bump the fee of a payment BDK has been shown ([`wallet::show_payment`]), telling
 /// it only which output is change and to keep to the same coins. BDK builds the bump; it is the
-/// signer that refuses it.
+/// signer that refuses it. The call goes through [`wallet::build_fee_bump`], which checks the fee
+/// rate first ([`wallet::check_fee_rate`]).
 pub fn fee_bump(host: &mut Wallet, tx: &Transaction, change: &Lock, fee_rate: FeeRate) -> Result<Psbt, String> {
     wallet::build_fee_bump(host, tx, &[], change, fee_rate)
 }
