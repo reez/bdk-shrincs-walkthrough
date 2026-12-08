@@ -167,6 +167,8 @@ pub fn finish(response: &[u8]) -> Result<(Transaction, Vec<TxOut>), String> {
         }
         let witness = [signature.clone(), lock.leaf_script.to_bytes(), lock.control_block.serialize()];
         input.final_script_witness = Some(Witness::from_slice(&witness));
+        // A P2TR spend has an empty scriptSig, so one that came with the PSBT is dropped.
+        input.final_script_sig = None;
     }
     Ok((psbt.extract_tx_unchecked_fee_rate(), prevouts))
 }

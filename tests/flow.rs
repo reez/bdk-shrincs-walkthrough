@@ -417,6 +417,24 @@ fn finish_refuses_a_response_without_the_signed_leaf() {
 }
 
 #[test]
+fn a_script_sig_is_dropped_by_finish_and_refused_by_the_check() {
+    let mut w = world(Policy::Stateful);
+    let candidates = w.candidates();
+    let change = w.watch.add(&w.signer.new_key());
+    let (mut unsigned, spent) = w.build(&candidates, &change);
+    // The request carries a final scriptSig for the first input.
+    unsigned.inputs[0].final_script_sig = Some(ScriptBuf::from_bytes(vec![0x51]));
+
+    let (response, _) = psbt::review_and_sign(&psbt::request(unsigned, &spent, &change), &mut w.signer).unwrap();
+    let (mut tx, prevouts) = psbt::finish(&response).unwrap();
+    assert!(tx.input[0].script_sig.is_empty());
+    check_spend(&tx, &prevouts).unwrap();
+
+    tx.input[0].script_sig = ScriptBuf::from_bytes(vec![0x51]);
+    assert_eq!(check_spend(&tx, &prevouts).unwrap_err(), "the scriptSig is not empty");
+}
+
+#[test]
 fn each_signature_covers_the_script_path_hash_under_the_bitcoin_tx_context() {
     let mut w = world(Policy::Stateful);
     let to = w.pay_to();

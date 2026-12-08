@@ -314,9 +314,9 @@ pub fn hash_to_sign(
         .map_err(|e| e.to_string())
 }
 
-/// Checks every input of a finished spend the way a node following the drafts would: the output
-/// commits to the leaf, the leaf is `<0x01 || key> OP_CHECKSIG` under `0xC2`, and the SHRINCS
-/// signature is valid for this transaction.
+/// Checks every input of a finished spend the way a node following the drafts would: the
+/// scriptSig is empty, the output commits to the leaf, the leaf is `<0x01 || key> OP_CHECKSIG`
+/// under `0xC2`, and the SHRINCS signature is valid for this transaction.
 ///
 /// No Bitcoin node knows these rules. This is the demo's own check.
 pub fn check_spend(tx: &Transaction, prevouts: &[TxOut]) -> Result<(), String> {
@@ -325,6 +325,9 @@ pub fn check_spend(tx: &Transaction, prevouts: &[TxOut]) -> Result<(), String> {
     }
     let secp = Secp256k1::new();
     for (index, prevout) in prevouts.iter().enumerate() {
+        if !tx.input[index].script_sig.is_empty() {
+            return Err("the scriptSig is not empty".into());
+        }
         let witness: Vec<&[u8]> = tx.input[index].witness.iter().collect();
         let [signature, leaf_script, control_block] = witness[..] else {
             return Err("the witness must be: signature, leaf script, control block".into());
