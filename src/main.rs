@@ -164,7 +164,7 @@ fn main() {
     println!("6. FEE BUMP");
     let spent_key = first.spent[0].0.lock.key;
     let left = signer.one_time_keys_left(&spent_key);
-    show_payment(&mut host, &first.tx, &first.spent);
+    show_payment(&mut host, &first.tx, &first.prevouts).expect("a valid spend");
     let by_bdk = today::fee_bump(&mut host, &first.tx, &first.change, rate(10)).expect("BDK builds it");
     let fee_by_bdk = by_bdk.fee().expect("known inputs").to_sat();
     let refusal = psbt::review_and_sign(&psbt::request(by_bdk, &first.spent, &first.change), &mut signer).expect_err("the signatures have grown");

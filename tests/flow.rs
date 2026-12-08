@@ -2,6 +2,7 @@
 //!
 //! The `today_*` tests assert what the ordinary library calls answer with `bdk_wallet 3.2.1`.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use bdk_shrincs_walkthrough::signer::{Policy, Refused, Signer};
@@ -37,8 +38,13 @@ struct World {
 }
 
 fn world(policy: Policy) -> World {
+    world_of([0x42; 32], policy)
+}
+
+/// The same world, as the signer with this seed has it.
+fn world_of(seed: [u8; 32], policy: Policy) -> World {
     let host = Wallet::create(EXTERNAL, INTERNAL).network(Network::Regtest).create_wallet_no_persist().unwrap();
-    let mut signer = Signer::new([0x42; 32], policy);
+    let mut signer = Signer::new(seed, policy);
     let mut watch = WatchList::default();
     let mut keys = Vec::new();
     for (n, sats) in [60_000, 100_000, 150_000].into_iter().enumerate() {
@@ -80,9 +86,34 @@ impl World {
         build_payment(&mut self.host, candidates, to, PAY, change, rate(5)).unwrap()
     }
 
+    /// Has the signer sign what BDK built, and finishes it into a payment.
+    fn sign(&mut self, unsigned: Psbt, spent: Vec<(Coin, usize)>, change: Lock) -> Payment {
+        let request = psbt::request(unsigned, &spent, &change);
+        let (response, review) = psbt::review_and_sign(&request, &mut self.signer).unwrap();
+        let (tx, prevouts) = psbt::finish(&response).unwrap();
+        Payment { tx, prevouts, spent, change, review }
+    }
+
     /// The one-time keys left on each of the three funded keys.
     fn keys_left(&self) -> Vec<u128> {
         self.keys.iter().map(|key| self.signer.one_time_keys_left(key)).collect()
+    }
+
+    /// Pays `amount` at 5 sat/vB, with the host wallet or `"with bdk_tx"`.
+    fn pay(&mut self, way: &str, amount: Amount) -> Result<Payment, String> {
+        let to = self.pay_to();
+        match way {
+            "with bdk_tx" => with_bdk_tx::pay(&mut self.watch, &mut self.signer, to, amount, rate(5)),
+            _ => pay(&mut self.host, &mut self.watch, &mut self.signer, to, amount, rate(5)),
+        }
+    }
+
+    /// Bumps the fee of `payment` the same way.
+    fn bump(&mut self, way: &str, payment: &Payment, fee_rate: FeeRate) -> Result<Payment, String> {
+        match way {
+            "with bdk_tx" => with_bdk_tx::bump(&mut self.signer, payment, fee_rate),
+            _ => bump(&mut self.host, &mut self.signer, payment, fee_rate),
+        }
     }
 }
 
@@ -695,7 +726,7 @@ fn today_a_fee_bump_priced_by_bdk_alone_is_refused_and_would_miss_its_fee_rate()
 
     // BDK cannot replace a payment it has not been shown, and it cannot tell which output is change.
     assert!(w.host.build_fee_bump(first.tx.compute_txid()).is_err());
-    show_payment(&mut w.host, &first.tx, &first.spent);
+    show_payment(&mut w.host, &first.tx, &first.prevouts).unwrap();
     let mut alone = w.host.build_fee_bump(first.tx.compute_txid()).unwrap();
     alone.fee_rate(rate(10));
     assert!(alone.finish().unwrap_err().to_string().contains("Insufficient funds"));
@@ -792,13 +823,85 @@ fn a_fee_bump_never_adds_a_coin_of_the_host_wallet() {
 fn a_fee_bump_takes_no_coin_the_payment_did_not_spend() {
     let mut w = world(Policy::Stateful);
     let to = w.pay_to();
-    let first = pay(&mut w.host, &mut w.watch, &mut w.signer, to, PAY, rate(5)).unwrap();
-    show_payment(&mut w.host, &first.tx, &first.spent);
-    // The payment did not need the 60000-sat coin.
-    let other = w.watch.coins().into_iter().find(|coin| coin.lock.key == w.keys[0]).unwrap();
-    let with_other = [first.spent.clone(), vec![(other, 548)]].concat();
+    let first = pay(&mut w.host, &mut w.watch, &mut w.signer, to.clone(), PAY, rate(5)).unwrap();
+    // A payment BDK was never shown is refused in BDK's own words.
+    let refusal = build_fee_bump(&mut w.host, &first.tx, &first.spent, &first.change, rate(10)).unwrap_err();
+    assert!(refusal.contains("Transaction not found"), "{refusal}");
+    show_payment(&mut w.host, &first.tx, &first.prevouts).unwrap();
+    // The payment did not need the 60000-sat coin. BDK knows that coin too, from a second payment.
+    let other = w.candidates().into_iter().find(|(coin, _)| coin.lock.key == w.keys[0]).unwrap();
+    let change = w.watch.add(&w.signer.new_key());
+    let alone = [other.clone()];
+    let (unsigned, spent) = build_payment(&mut w.host, &alone, to, Amount::from_sat(50_000), &change, rate(5)).unwrap();
+    let second = w.sign(unsigned, spent, change);
+    show_payment(&mut w.host, &second.tx, &second.prevouts).unwrap();
+
+    let with_other = [first.spent.clone(), vec![other.clone()]].concat();
     let refusal = build_fee_bump(&mut w.host, &first.tx, &with_other, &first.change, rate(10)).unwrap_err();
     assert!(refusal.contains("is not a coin of the payment"), "{refusal}");
+
+    // Nor one of the payment's own coins with another output: that coin's with its lock, the right
+    // one a sat higher, or the right amount under that coin's script.
+    let bends: [fn(&mut Coin, &Coin); 3] = [
+        |coin, other| (coin.txout, coin.lock) = (other.txout.clone(), other.lock.clone()),
+        |coin, _| coin.txout.value += Amount::from_sat(1),
+        |coin, other| coin.txout.script_pubkey = other.txout.script_pubkey.clone(),
+    ];
+    for bend in bends {
+        let mut bent = first.spent.clone();
+        bend(&mut bent[0].0, &other.0);
+        let refusal = build_fee_bump(&mut w.host, &first.tx, &bent, &first.change, rate(10)).unwrap_err();
+        assert!(refusal.contains("is not a coin of the payment"), "{refusal}");
+    }
+
+    // Nor one of them a second time, at a size of nothing. BDK would set the fee for that size, and
+    // the signer would be told the first.
+    let mut twice = first.spent.clone();
+    twice.insert(1, (twice[0].0.clone(), 0));
+    let refusal = build_fee_bump(&mut w.host, &first.tx, &twice, &first.change, rate(10)).unwrap_err();
+    assert!(refusal.contains("is listed twice"), "{refusal}");
+}
+
+#[test]
+fn bdk_is_shown_a_payment_only_as_a_valid_spend() {
+    let mut w = world(Policy::Stateful);
+    let to = w.pay_to();
+    let first = pay(&mut w.host, &mut w.watch, &mut w.signer, to, PAY, rate(5)).unwrap();
+    let shown = |w: &World| w.host.tx_graph().get_tx(first.tx.compute_txid()).is_some();
+
+    // A coin said to be worth more would make the fee look larger, and the fee is what BDK ranks by.
+    let mut worth_more = first.prevouts.clone();
+    worth_more[1].value += Amount::from_sat(60_000);
+    let refusal = show_payment(&mut w.host, &first.tx, &worth_more).unwrap_err();
+    assert!(refusal.contains("the SHRINCS signature of input 0 is not valid"), "{refusal}");
+    assert!(!shown(&w));
+    show_payment(&mut w.host, &first.tx, &first.prevouts).unwrap();
+    assert!(shown(&w));
+
+    // The signer cannot know what a coin is worth, or which of its keys locks it. So it signs a
+    // second spend of the same coins that says each is worth a sat more, and a third that says the
+    // 100,000-sat coin is locked to the 60,000-sat coin's key. Each is valid on its own.
+    // `show_payment` keeps BDK to the outputs it was shown first.
+    type Lie = fn(&mut Vec<(Coin, usize)>);
+    let lies: [Lie; 2] = [
+        |coins| coins.iter_mut().for_each(|(coin, _)| coin.txout.value += Amount::from_sat(1)),
+        |coins| {
+            let (small, size) = coins.remove(0);
+            (coins[0].0.txout.script_pubkey, coins[0].0.lock, coins[0].1) =
+                (small.lock.script_pubkey.clone(), small.lock, size)
+        },
+    ];
+    for lie in lies {
+        let mut lying = w.candidates();
+        lie(&mut lying);
+        let change = w.watch.add(&w.signer.new_key());
+        let (unsigned, spent) = w.build(&lying, &change);
+        let other = w.sign(unsigned, spent, change);
+        check_spend(&other.tx, &other.prevouts).unwrap();
+        let refusal = show_payment(&mut w.host, &other.tx, &other.prevouts).unwrap_err();
+        assert!(refusal.contains("BDK was shown another output for"), "{refusal}");
+        assert!(w.host.tx_graph().get_tx(other.tx.compute_txid()).is_none());
+    }
 }
 
 #[test]
@@ -821,73 +924,243 @@ fn a_fee_bump_can_be_bumped_again() {
     assert_eq!(w.signer.one_time_keys_left(&w.keys[2]), 23);
 }
 
-/// The payment with another coin list, or with a transaction that spends its first coin twice.
-/// `other` is a coin it did not spend.
-fn with_coins(payment: Payment, list: &str, other: &Coin) -> Payment {
-    let (mut tx, mut spent) = (payment.tx, payment.spent);
-    match list {
-        "the same" => {}
-        "another order" => spent.reverse(),
-        "one more" => spent.push((other.clone(), 548)),
-        "one fewer" => drop(spent.pop()),
-        "one swapped" => spent[0] = (other.clone(), 548),
-        "one twice" => spent[0] = spent[1].clone(),
-        "the same, for a coin spent twice" => tx.input[1].previous_output = tx.input[0].previous_output,
-        "none" => spent.clear(),
-        _ => panic!("no such coin list: {list}"),
+/// A copy of the payment.
+fn copy(payment: &Payment) -> Payment {
+    let psbt::Review { payments, change, fee, signature_bytes } = &payment.review;
+    let review = psbt::Review {
+        payments: payments.clone(),
+        change: *change,
+        fee: *fee,
+        signature_bytes: signature_bytes.clone(),
+    };
+    Payment {
+        tx: payment.tx.clone(),
+        prevouts: payment.prevouts.clone(),
+        spent: payment.spent.clone(),
+        change: payment.change.clone(),
+        review,
     }
-    Payment { tx, spent, ..payment }
 }
 
-/// The rule both fee bumps keep: the replacement spends the payment's coins, or the bump is refused
-/// and no one-time key is used. Each row is the amount paid, a coin list and whether that list is
-/// right. 50,000 sats is paid from one coin and 200,000 from two.
+/// Everything BDK holds: its transactions, and each output it was shown.
+fn held(host: &Wallet) -> (BTreeSet<Txid>, BTreeMap<OutPoint, TxOut>) {
+    let graph = host.tx_graph();
+    let outputs = graph.all_txouts().map(|(outpoint, txout)| (outpoint, txout.clone()));
+    (graph.full_txs().map(|tx| tx.txid).collect(), outputs.collect())
+}
+
+/// The payment with one part changed. `other` is a coin it did not spend. The last part is every
+/// part at once, the payment another signer makes of the same amount.
+fn bent(payment: Payment, part: &str, other: &Coin) -> Payment {
+    let (mut tx, mut prevouts, mut spent) = (payment.tx, payment.prevouts, payment.spent);
+    let (mut change, mut review) = (payment.change, payment.review);
+    let sat = Amount::from_sat(1);
+    match part {
+        "nothing" => {}
+        "the coins listed in another order" => spent.reverse(),
+        "one more coin listed" => spent.push((other.clone(), 548)),
+        "one fewer coin listed" => drop(spent.pop()),
+        "a listed coin swapped for another" => spent[0] = (other.clone(), 548),
+        "a coin listed twice" => spent[0] = spent[1].clone(),
+        "every coin listed, and the first once more" => spent.push(spent[0].clone()),
+        "no coin listed" => spent.clear(),
+        "a listed coin under another coin's outpoint" => spent[0].0.outpoint = other.outpoint,
+        "a listed coin with another coin's output" => spent[0].0.txout = other.txout.clone(),
+        "a listed coin with another coin's lock" => spent[0].0.lock = other.lock.clone(),
+        "a listed coin with another coin's output and lock" => {
+            (spent[0].0.txout, spent[0].0.lock) = (other.txout.clone(), other.lock.clone())
+        }
+        "a listed coin with another coin's script and lock, at its own value" => {
+            (spent[0].0.txout.script_pubkey, spent[0].0.lock) = (other.txout.script_pubkey.clone(), other.lock.clone())
+        }
+        "a listed coin whose lock names another key" => spent[0].0.lock.key = other.lock.key,
+        "a listed coin whose lock has another leaf script" => {
+            spent[0].0.lock.leaf_script = other.lock.leaf_script.clone()
+        }
+        "a listed coin whose lock has another control block" => {
+            // Another coin's control block can be the same, so one bit of this one is flipped.
+            let mut bytes = spent[0].0.lock.control_block.serialize();
+            bytes[0] ^= 1;
+            spent[0].0.lock.control_block = ControlBlock::decode(&bytes).unwrap()
+        }
+        "a listed coin said to be worth a sat more" => spent[0].0.txout.value += sat,
+        "a previous output said to be worth a sat more" => prevouts[0].value += sat,
+        "a coin said to be worth a sat more, in the list and the previous outputs" => {
+            spent.iter_mut().find(|(coin, _)| coin.outpoint == tx.input[0].previous_output).unwrap().0.txout.value +=
+                sat;
+            prevouts[0].value += sat
+        }
+        "a transaction that spends its first coin twice" => tx.input[1].previous_output = tx.input[0].previous_output,
+        "a transaction that pays a sat less" => tx.output[0].value -= sat,
+        "a fee said to be nothing" => review.fee = Amount::ZERO,
+        "a fee said to be a sat more" => review.fee += sat,
+        "another key's lock as the change lock" => change = other.lock.clone(),
+        "a change lock that names another key" => change.key = other.lock.key,
+        "a review that shows a sat more paid" => review.payments[0].1 += sat,
+        "a review that shows another address paid" => review.payments[0].0 = other.lock.address(),
+        "every part, as another signer made it" => {
+            return world_of([0x43; 32], Policy::Stateful).pay("with a wallet", review.payments[0].1).unwrap()
+        }
+        _ => panic!("no such part: {part}"),
+    }
+    Payment { tx, prevouts, spent, change, review }
+}
+
+/// The rule both fee bumps keep. A payment whose parts do not agree with its transaction, or that
+/// another signer made, is refused before BDK or the signer is shown anything, and no one-time key
+/// is used. Any other is replaced by a valid spend of the same coins, paying the same payments and
+/// a higher fee, or it is refused and no one-time key is used.
+///
+/// Agreeing is all a fee bump can ask, as it is for the signer. A payment signed for a coin's wrong
+/// amount agrees with itself, and only a node would notice.
+///
+/// Each row is the amount paid, the part of the payment that is changed, and why the bump is refused
+/// (`None`: it goes through). 50,000 sats is paid from one coin and 200,000 from two.
 #[test]
-fn a_fee_bump_spends_the_payments_coins_or_is_refused_with_and_without_a_wallet() {
+fn a_fee_bump_replaces_the_payment_or_is_refused_with_and_without_a_wallet() {
+    let not_the_coins = Some("the payment's coin list is not what its transaction spends");
+    let not_the_fee = Some("the payment's fee is not what its transaction pays");
+    let not_signed = Some("the SHRINCS signature of input 0 is not valid for this transaction");
+    let not_the_change = Some("the payment's change is not what its signer was shown");
     let rows = [
-        (200_000, "the same", true),
-        (200_000, "another order", true),
-        (50_000, "one more", false),
-        (200_000, "one fewer", false),
-        (50_000, "one swapped", false),
-        (200_000, "one swapped", false),
-        (200_000, "one twice", false),
-        (200_000, "the same, for a coin spent twice", false),
-        (50_000, "none", false),
+        (200_000, "nothing", None),
+        (200_000, "the coins listed in another order", None),
+        (50_000, "one more coin listed", not_the_coins),
+        (200_000, "one fewer coin listed", not_the_coins),
+        (50_000, "a listed coin swapped for another", not_the_coins),
+        (200_000, "a listed coin swapped for another", not_the_coins),
+        (200_000, "a coin listed twice", not_the_coins),
+        (200_000, "every coin listed, and the first once more", not_the_coins),
+        (50_000, "no coin listed", not_the_coins),
+        (50_000, "a listed coin under another coin's outpoint", not_the_coins),
+        (50_000, "a listed coin with another coin's output", not_the_coins),
+        (50_000, "a listed coin with another coin's lock", not_the_coins),
+        (50_000, "a listed coin with another coin's output and lock", not_the_coins),
+        (50_000, "a listed coin with another coin's script and lock, at its own value", not_the_coins),
+        (200_000, "a listed coin whose lock names another key", not_the_coins),
+        (200_000, "a listed coin whose lock has another leaf script", not_the_coins),
+        (200_000, "a listed coin whose lock has another control block", not_the_coins),
+        (200_000, "a listed coin said to be worth a sat more", not_the_coins),
+        (200_000, "a previous output said to be worth a sat more", not_signed),
+        (200_000, "a coin said to be worth a sat more, in the list and the previous outputs", not_signed),
+        (
+            200_000,
+            "a transaction that spends its first coin twice",
+            Some("input 1 spends a coin that an earlier input"),
+        ),
+        (200_000, "a transaction that pays a sat less", not_signed),
+        (200_000, "a fee said to be nothing", not_the_fee),
+        (200_000, "a fee said to be a sat more", not_the_fee),
+        (200_000, "another key's lock as the change lock", not_the_change),
+        (200_000, "a change lock that names another key", not_the_change),
+        (200_000, "a review that shows a sat more paid", not_the_change),
+        (200_000, "a review that shows another address paid", not_the_change),
+        (200_000, "every part, as another signer made it", Some("UnknownKey")),
     ];
     // BDK answers for itself while it knows nothing of the payment, so the wallet runs both ways.
     let ways = ["with a wallet", "with a wallet shown the payment before", "with bdk_tx"];
-    for (way, (sats, list, right)) in ways.into_iter().flat_map(|way| rows.map(|row| (way, row))) {
-        let mut w = world(Policy::Stateful);
-        let (to, amount) = (w.pay_to(), Amount::from_sat(sats));
-        let first = match way {
-            "with bdk_tx" => with_bdk_tx::pay(&mut w.watch, &mut w.signer, to, amount, rate(5)).unwrap(),
-            _ => pay(&mut w.host, &mut w.watch, &mut w.signer, to, amount, rate(5)).unwrap(),
-        };
-        if way == "with a wallet shown the payment before" {
-            show_payment(&mut w.host, &first.tx, &first.spent);
-        }
-        let spends = |payment: &Payment| payment.tx.input.iter().map(|txin| txin.previous_output).collect::<Vec<_>>();
-        let other = w.watch.coins().into_iter().find(|coin| !spends(&first).contains(&coin.outpoint)).unwrap();
-        let first = with_coins(first, list, &other);
-        let mut coins = spends(&first);
-        let left = |w: &World| (w.keys_left(), w.signer.one_time_keys_left(&first.change.key));
-        let before = left(&w);
-        let bumped = match way {
-            "with bdk_tx" => with_bdk_tx::bump(&mut w.signer, &first, rate(10)),
-            _ => bump(&mut w.host, &mut w.signer, &first, rate(10)),
-        };
-        let run = format!("{sats} sats {way}, coin list: {list}");
-        match bumped {
-            Err(refusal) => {
-                assert!(!right, "{run}: {refusal}");
-                assert_eq!(left(&w), before, "{run}: refused, but a one-time key is gone");
+    for way in ways {
+        let made = |sats: u64| {
+            let mut w = world(Policy::Stateful);
+            let first = w.pay(way, Amount::from_sat(sats)).unwrap();
+            if way == "with a wallet shown the payment before" {
+                show_payment(&mut w.host, &first.tx, &first.prevouts).unwrap();
             }
-            Ok(bumped) => {
-                let mut again: Vec<OutPoint> = bumped.tx.input.iter().map(|txin| txin.previous_output).collect();
-                again.sort();
-                coins.sort();
-                assert_eq!(again, coins, "{run}: the replacement spends other coins");
+            (w, first)
+        };
+        // A refusal changes nothing, and every refused row checks that. So the refused rows of one
+        // amount run one after another on one payment, and a row that goes through gets its own.
+        let mut shared = BTreeMap::new();
+        for (sats, part, refused) in rows {
+            let mut own;
+            let (w, honest) = match refused {
+                Some(_) => shared.entry(sats).or_insert_with(|| made(sats)),
+                None => {
+                    own = made(sats);
+                    &mut own
+                }
+            };
+            // What the payment really did. The watch list has each coin as it is.
+            let coins = w.watch.coins();
+            let outputs_spent = |tx: &Transaction| -> Vec<TxOut> {
+                let coin = |txin: &TxIn| coins.iter().find(|coin| coin.outpoint == txin.previous_output).unwrap();
+                tx.input.iter().map(|txin| coin(txin).txout.clone()).collect()
+            };
+            let coins_spent = |tx: &Transaction| {
+                let mut spent: Vec<OutPoint> = tx.input.iter().map(|txin| txin.previous_output).collect();
+                spent.sort();
+                spent
+            };
+            let paid = |payment: &Payment| {
+                let payments =
+                    payment.tx.output.iter().filter(|txout| txout.script_pubkey != payment.change.script_pubkey);
+                payments.cloned().collect::<Vec<_>>()
+            };
+            let (spent, payments) = (coins_spent(&honest.tx), paid(honest));
+            let fee = check_spend(&honest.tx, &outputs_spent(&honest.tx)).unwrap();
+
+            let other = coins.iter().find(|coin| !spent.contains(&coin.outpoint)).unwrap();
+            let first = bent(copy(honest), part, other);
+            let keys = |w: &World| (w.keys_left(), w.signer.one_time_keys_left(&first.change.key));
+            let before = (keys(w), held(&w.host));
+            let run = format!("{sats} sats {way}, with {part}");
+            match (w.bump(way, &first, rate(10)), refused) {
+                (Err(refusal), Some(reason)) => {
+                    assert!(refusal.contains(reason), "{run}: {refusal}");
+                    assert_eq!(keys(w), before.0, "{run}: refused, but a one-time key is gone");
+                    assert!(held(&w.host) == before.1, "{run}: refused, but BDK was shown something");
+                }
+                (Ok(bumped), None) => {
+                    assert_eq!(coins_spent(&bumped.tx), spent, "{run}: the replacement spends other coins");
+                    // Valid for the coins as they really are, not only as the payment lists them.
+                    let prevouts = outputs_spent(&bumped.tx);
+                    let new_fee = check_spend(&bumped.tx, &prevouts).unwrap_or_else(|e| panic!("{run}: {e}"));
+                    assert_eq!(paid(&bumped), payments, "{run}: the replacement pays something else");
+                    assert!(new_fee > fee, "{run}: the replacement pays no more");
+                }
+                (Err(refusal), None) => panic!("{run}: {refusal}"),
+                (Ok(_), Some(reason)) => panic!("{run}: went through, and should be refused: {reason}"),
+            }
+        }
+    }
+}
+
+/// A replacement can be smaller than its payment, and a higher rate then comes to a lower fee.
+/// `bdk_wallet` asks only for a higher rate, so [`build_fee_bump`] refuses a replacement that would
+/// not pay more than the payment did, before anything is signed. `bdk_tx` is told what the payment
+/// paid, and pays more.
+#[test]
+fn a_fee_bump_pays_more_than_the_payment_or_is_refused() {
+    // Made by hand, since neither builds one: a payment with its change in five outputs, and `more`
+    // sats of fee on top of what BDK set.
+    let made = |w: &mut World, more: Amount| {
+        let candidates = w.candidates();
+        let change = w.watch.add(&w.signer.new_key());
+        let (mut unsigned, spent) = w.build(&candidates, &change);
+        let small = TxOut { value: Amount::from_sat(1_000), script_pubkey: change.script_pubkey.clone() };
+        unsigned.unsigned_tx.output[1].value -= small.value * 4 + more;
+        unsigned.unsigned_tx.output.extend(vec![small; 4]);
+        unsigned.outputs.extend(vec![Default::default(); 4]);
+        w.sign(unsigned, spent, change)
+    };
+    for way in ["with a wallet", "with bdk_tx"] {
+        // With a wallet, a replacement at 6 sat/vB pays that rate for its size, whatever the payment paid.
+        let mut w = world(Policy::Stateful);
+        let low = made(&mut w, Amount::ZERO);
+        let replacement = w.bump(way, &low, rate(6)).unwrap().review.fee;
+        // So a payment that paid as much is not replaced by the wallet, and one that paid a sat less is.
+        for (less, refused) in [(0, way == "with a wallet"), (1, false)] {
+            let mut w = world(Policy::Stateful);
+            let first = made(&mut w, replacement - low.review.fee - Amount::from_sat(less));
+            first.check().unwrap();
+            let before = w.keys_left();
+            match (w.bump(way, &first, rate(6)), refused) {
+                (Err(refusal), true) => {
+                    assert!(refusal.contains("the replacement would not pay more than the payment"), "{refusal}");
+                    assert_eq!(w.keys_left(), before);
+                }
+                (Ok(bumped), false) => assert!(bumped.review.fee > first.review.fee, "{way}, {less} sat less"),
+                (answer, _) => panic!("{way}, {less} sat less: {:?}", answer.map(|payment| payment.review)),
             }
         }
     }

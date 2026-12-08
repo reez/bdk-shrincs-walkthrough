@@ -237,16 +237,25 @@ pub fn build_payment(
 ///
 /// BDK ranks conflicting payments by when it saw them. There is no mempool here, so the fee stands
 /// in for that time: a replacement pays more, so BDK ranks it above the payment it replaces.
-pub fn show_payment(host: &mut Wallet, tx: &Transaction, spent: &[(Coin, usize)]) {
+///
+/// BDK keeps what it is shown, so it is shown nothing unless `tx` is a valid spend of `prevouts`
+/// ([`check_spend`]). The signatures cover the previous outputs, so the fee is the one the signer
+/// signed for.
+pub fn show_payment(host: &mut Wallet, tx: &Transaction, prevouts: &[TxOut]) -> Result<(), String> {
+    let fee = check_spend(tx, prevouts)?;
     let mut update = Update::default();
-    for (coin, _) in spent {
-        update.tx_update.txouts.insert(coin.outpoint, coin.txout.clone());
+    for (txin, prevout) in tx.input.iter().zip(prevouts) {
+        // `bdk_chain` expects a coin's output never to change. Shown another, a debug build panics and a
+        // release build swaps it in.
+        if host.tx_graph().get_txout(txin.previous_output).is_some_and(|shown| shown != prevout) {
+            return Err(format!("BDK was shown another output for {}", txin.previous_output));
+        }
+        update.tx_update.txouts.insert(txin.previous_output, prevout.clone());
     }
-    let paid_in: u64 = spent.iter().map(|(coin, _)| coin.txout.value.to_sat()).sum();
-    let paid_out: u64 = tx.output.iter().map(|txout| txout.value.to_sat()).sum();
     update.tx_update.txs.push(Arc::new(tx.clone()));
-    update.tx_update.seen_ats.insert((tx.compute_txid(), paid_in.saturating_sub(paid_out)));
+    update.tx_update.seen_ats.insert((tx.compute_txid(), fee.to_sat()));
     host.apply_update(update).expect("an update without chain data always applies");
+    Ok(())
 }
 
 /// Rebuilds `tx` at a higher fee rate with BDK's `build_fee_bump`. BDK must have been shown the
@@ -257,10 +266,13 @@ pub fn show_payment(host: &mut Wallet, tx: &Transaction, spent: &[(Coin, usize)]
 /// them, with the size its NEXT signature will have, as answered by the signer. Each coin is then
 /// handed to BDK once more with that weight and its leaf script, replacing what BDK worked out.
 ///
-/// Limit: only the same coins. A coin in `resized` that `tx` does not spend is refused, and
-/// `manually_selected_only` keeps BDK from adding one of the host wallet's own coins, which the
-/// signer cannot sign for. If the coins no longer cover the fee, this fails before anything is
-/// signed.
+/// Limit: only the same coins. A coin in `resized` that `tx` does not spend, that is listed twice,
+/// or whose output is not the one BDK was shown, is refused, and `manually_selected_only` keeps BDK
+/// from adding one of the host wallet's own coins, which the signer cannot sign for. If the coins
+/// no longer cover the fee, this fails before anything is signed.
+///
+/// `bdk_wallet` holds a fee bump to a higher rate, and a replacement smaller than `tx` can pay
+/// less at a higher rate. One that would not pay more than `tx` did is refused as well.
 pub fn build_fee_bump(
     host: &mut Wallet,
     tx: &Transaction,
@@ -268,13 +280,24 @@ pub fn build_fee_bump(
     change: &Lock,
     fee_rate: FeeRate,
 ) -> Result<Psbt, String> {
-    let spent_by_tx = |coin: &Coin| tx.input.iter().any(|txin| txin.previous_output == coin.outpoint);
-    if let Some((coin, _)) = resized.iter().find(|(coin, _)| !spent_by_tx(coin)) {
-        return Err(format!("{} is not a coin of the payment", coin.outpoint));
-    }
+    let of_payment = |coin: &Coin| {
+        let spent_by_tx = tx.input.iter().any(|txin| txin.previous_output == coin.outpoint);
+        spent_by_tx && host.tx_graph().get_txout(coin.outpoint) == Some(&coin.txout)
+    };
+    let stray = resized.iter().find(|(coin, _)| !of_payment(coin)).map(|(coin, _)| coin.outpoint);
+    // BDK would set the fee for the last size it is told for a coin, and the signer is told the first.
+    let mut listed = BTreeSet::new();
+    let twice = resized.iter().find(|(coin, _)| !listed.insert(coin.outpoint)).map(|(coin, _)| coin.outpoint);
     let payments = tx.output.iter().filter(|txout| txout.script_pubkey != change.script_pubkey);
     let payments = payments.map(|txout| (txout.script_pubkey.clone(), txout.value)).collect();
+    // BDK answers first, so that a payment it was never shown is refused in BDK's own words.
     let mut builder = host.build_fee_bump(tx.compute_txid()).map_err(|e| e.to_string())?;
+    if let Some(outpoint) = stray {
+        return Err(format!("{outpoint} is not a coin of the payment as BDK was shown it"));
+    }
+    if let Some(outpoint) = twice {
+        return Err(format!("{outpoint} is listed twice"));
+    }
     for (coin, signature_bytes) in resized {
         let weight = coin.lock.satisfaction_weight(*signature_bytes);
         builder
@@ -287,7 +310,12 @@ pub fn build_fee_bump(
         .set_recipients(payments)
         .drain_to(change.script_pubkey.clone())
         .fee_rate(fee_rate);
-    builder.finish().map_err(|e| e.to_string())
+    let replacement = builder.finish().map_err(|e| e.to_string())?;
+    let paid = host.calculate_fee(tx).map_err(|e| e.to_string())?;
+    if replacement.fee().map_err(|e| e.to_string())? <= paid {
+        return Err("the replacement would not pay more than the payment".into());
+    }
+    Ok(replacement)
 }
 
 /// Inputs signal that the payment may be replaced with a higher fee (BIP-125).

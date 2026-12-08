@@ -42,6 +42,37 @@ impl Payment {
     pub fn fee_rate(&self) -> f64 {
         self.review.fee.to_sat() as f64 / self.tx.vsize() as f64
     }
+
+    /// Whether the parts agree with the transaction: it is a valid spend of `prevouts`, `spent`
+    /// lists exactly its coins, each with its previous output and its lock, `review.fee` is the
+    /// fee it pays, and `change` is the lock of every output that `review` does not show as a
+    /// payment. Both fee bumps ask this first, before BDK or the signer is shown anything.
+    pub fn check(&self) -> Result<(), String> {
+        let fee = wallet::check_spend(&self.tx, &self.prevouts)?;
+        // The same coins with the same outputs, in any order.
+        let mut listed: Vec<_> = self.spent.iter().map(|(coin, _)| (coin.outpoint, &coin.txout)).collect();
+        let mut spends: Vec<_> = self.tx.input.iter().map(|txin| txin.previous_output).zip(&self.prevouts).collect();
+        listed.sort();
+        spends.sort();
+        // A listed lock must be the one for its key, and the one its coin is locked with.
+        let locked = |coin: &wallet::Coin| {
+            coin.lock == wallet::Lock::for_key(&coin.lock.key) && coin.lock.script_pubkey == coin.txout.script_pubkey
+        };
+        if listed != spends || !self.spent.iter().all(|(coin, _)| locked(coin)) {
+            return Err("the payment's coin list is not what its transaction spends".into());
+        }
+        if fee != self.review.fee {
+            return Err("the payment's fee is not what its transaction pays".into());
+        }
+        // The change lock is the one for its key, and every other output is a payment the signer showed.
+        let paid = self.tx.output.iter().filter(|txout| txout.script_pubkey != self.change.script_pubkey);
+        let paid = paid.map(|txout| (txout.script_pubkey.clone(), txout.value));
+        let shown = self.review.payments.iter().map(|(to, amount)| (to.script_pubkey(), *amount));
+        if self.change != wallet::Lock::for_key(&self.change.key) || !paid.eq(shown) {
+            return Err("the payment's change is not what its signer was shown".into());
+        }
+        Ok(())
+    }
 }
 
 /// The whole spend, start to finish: ask the signer for sizes, let BDK pick coins and build,
@@ -65,21 +96,25 @@ pub fn pay(
     sign_and_finish(unsigned, spent, change, signer)
 }
 
-/// A fee bump, start to finish: show BDK the payment, ask the signer for the sizes again (a
-/// stateful signature grows with each use), let BDK rebuild with each coin handed to it once more
-/// at its new size, then sign, finish and check as before.
+/// A fee bump, start to finish: check the payment ([`Payment::check`]), ask the signer for the
+/// sizes again (a stateful signature grows with each use), show the payment to BDK, let BDK rebuild
+/// with each coin handed to it once more at its new size, then sign, finish and check as before.
+///
+/// The signer is asked before BDK is shown anything. It refuses a key that is not its own, so BDK
+/// is only shown a payment this signer signed.
 pub fn bump(
     host: &mut Wallet,
     signer: &mut signer::Signer,
     payment: &Payment,
     fee_rate: FeeRate,
 ) -> Result<Payment, String> {
-    wallet::show_payment(host, &payment.tx, &payment.spent);
+    payment.check()?;
     let mut resized = Vec::new();
     for (coin, _) in &payment.spent {
         let size = signer.next_signature_size(&coin.lock.key).map_err(|refused| format!("{refused:?}"))?;
         resized.push((coin.clone(), size));
     }
+    wallet::show_payment(host, &payment.tx, &payment.prevouts)?;
     let unsigned = wallet::build_fee_bump(host, &payment.tx, &resized, &payment.change, fee_rate)?;
     sign_and_finish(unsigned, resized, payment.change.clone(), signer)
 }
