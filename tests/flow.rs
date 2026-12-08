@@ -562,6 +562,78 @@ fn a_fee_bump_can_be_bumped_again() {
     assert!((14.95..=15.05).contains(&third.fee_rate()), "{}", third.fee_rate());
 }
 
+/// The payment with another coin list, or with a transaction that spends its first coin twice.
+/// `other` is a coin it did not spend.
+fn with_coins(payment: Payment, list: &str, other: &Coin) -> Payment {
+    let (mut tx, mut spent) = (payment.tx, payment.spent);
+    match list {
+        "the same" => {}
+        "another order" => spent.reverse(),
+        "one more" => spent.push((other.clone(), 548)),
+        "one fewer" => drop(spent.pop()),
+        "one swapped" => spent[0] = (other.clone(), 548),
+        "one twice" => spent[0] = spent[1].clone(),
+        "the same, for a coin spent twice" => tx.input[1].previous_output = tx.input[0].previous_output,
+        "none" => spent.clear(),
+        _ => panic!("no such coin list: {list}"),
+    }
+    Payment { tx, spent, ..payment }
+}
+
+/// The rule both fee bumps keep: the replacement spends the payment's coins, or the bump is refused
+/// and no one-time key is used. Each row is the amount paid, a coin list and whether that list is
+/// right. 50,000 sats is paid from one coin and 200,000 from two.
+#[test]
+fn a_fee_bump_spends_the_payments_coins_or_is_refused_with_and_without_a_wallet() {
+    let rows = [
+        (200_000, "the same", true),
+        (200_000, "another order", true),
+        (50_000, "one more", false),
+        (200_000, "one fewer", false),
+        (50_000, "one swapped", false),
+        (200_000, "one swapped", false),
+        (200_000, "one twice", false),
+        (200_000, "the same, for a coin spent twice", false),
+        (50_000, "none", false),
+    ];
+    // BDK answers for itself while it knows nothing of the payment, so the wallet runs both ways.
+    let ways = ["with a wallet", "with a wallet shown the payment before", "with bdk_tx"];
+    for (way, (sats, list, right)) in ways.into_iter().flat_map(|way| rows.map(|row| (way, row))) {
+        let mut w = world(Policy::Stateful);
+        let (to, amount) = (w.pay_to(), Amount::from_sat(sats));
+        let first = match way {
+            "with bdk_tx" => with_bdk_tx::pay(&mut w.watch, &mut w.signer, to, amount, rate(5)).unwrap(),
+            _ => pay(&mut w.host, &mut w.watch, &mut w.signer, to, amount, rate(5)).unwrap(),
+        };
+        if way == "with a wallet shown the payment before" {
+            show_payment(&mut w.host, &first.tx, &first.spent);
+        }
+        let spends = |payment: &Payment| payment.tx.input.iter().map(|txin| txin.previous_output).collect::<Vec<_>>();
+        let other = w.watch.coins().into_iter().find(|coin| !spends(&first).contains(&coin.outpoint)).unwrap();
+        let first = with_coins(first, list, &other);
+        let mut coins = spends(&first);
+        let left = |w: &World| (w.keys_left(), w.signer.one_time_keys_left(&first.change.key));
+        let before = left(&w);
+        let bumped = match way {
+            "with bdk_tx" => with_bdk_tx::bump(&mut w.signer, &first, rate(10)),
+            _ => bump(&mut w.host, &mut w.signer, &first, rate(10)),
+        };
+        let run = format!("{sats} sats {way}, coin list: {list}");
+        match bumped {
+            Err(refusal) => {
+                assert!(!right, "{run}: {refusal}");
+                assert_eq!(left(&w), before, "{run}: refused, but a one-time key is gone");
+            }
+            Ok(bumped) => {
+                let mut again: Vec<OutPoint> = bumped.tx.input.iter().map(|txin| txin.previous_output).collect();
+                again.sort();
+                coins.sort();
+                assert_eq!(again, coins, "{run}: the replacement spends other coins");
+            }
+        }
+    }
+}
+
 // ---- The same payment with bdk_tx ----
 
 #[test]

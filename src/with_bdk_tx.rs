@@ -10,7 +10,7 @@ use bdk_tx::{
     selection_algorithm_lowest_fee_bnb, ChangeScript, Input, InputCandidates, Output, PsbtParams, RbfParams,
     SelectorParams,
 };
-use bdk_wallet::bitcoin::{Amount, FeeRate, ScriptBuf, TxIn, TxOut};
+use bdk_wallet::bitcoin::{Amount, FeeRate, OutPoint, ScriptBuf, TxIn, TxOut};
 
 use crate::signer::Signer;
 use crate::wallet::{psbt_input, Coin, Lock, WatchList, REPLACEABLE};
@@ -69,9 +69,20 @@ pub fn pay(
 /// [`crate::bump`] without the `Wallet`. `bdk_tx` is not shown the payment it replaces: it is told
 /// that payment's weight and fee, and handed the same coins at the sizes the signer answers now.
 ///
-/// Limit: only the same coins. If they no longer cover the fee (a lost counter makes every
-/// signature 5777 bytes), this fails. A wallet would offer its other coins as well.
+/// Limit: only the same coins. A payment whose `spent` is not exactly the coins its `tx` spends is
+/// refused, since the result could be a second payment and not a replacement. If the coins no
+/// longer cover the fee (a lost counter makes every signature 5777 bytes), this fails. A wallet
+/// would offer its other coins as well.
 pub fn bump(signer: &mut Signer, payment: &Payment, fee_rate: FeeRate) -> Result<Payment, String> {
+    // `bdk_tx` never sees the payment, so this check is all that ties the replacement to the payment's coins.
+    let sorted = |mut outpoints: Vec<OutPoint>| {
+        outpoints.sort();
+        outpoints
+    };
+    let listed = sorted(payment.spent.iter().map(|(coin, _)| coin.outpoint).collect());
+    if listed != sorted(payment.tx.input.iter().map(|txin| txin.previous_output).collect()) {
+        return Err("the payment's coin list is not what its transaction spends".into());
+    }
     let resized = sized(signer, payment.spent.iter().map(|(coin, _)| coin.clone()))?;
     let inputs = resized.iter().map(input).collect::<Result<Vec<_>, _>>()?;
     let is_payment = |txout: &&TxOut| txout.script_pubkey != payment.change.script_pubkey;
