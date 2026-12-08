@@ -69,7 +69,8 @@ pub struct Review {
 /// one key would need two different sizes from one answer), and no input for another signer. An
 /// input that asks for another sighash type than the default is refused, and so is one that names
 /// no key or comes without its leaf script, since [`finish`] could not use the signatures. So is a
-/// transaction no node would take, whatever its signatures ([`check_transaction`]).
+/// transaction that fails what a node checks before it runs a script ([`check_transaction`]). That
+/// leaves out the weight with its witnesses, so a spend too heavy for a block is not refused here.
 pub fn review_and_sign(request: &[u8], signer: &mut Signer) -> Result<(Vec<u8>, Review), String> {
     let mut psbt = Psbt::deserialize(request).map_err(|e| e.to_string())?;
     let tx = psbt.unsigned_tx.clone();
