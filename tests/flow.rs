@@ -11,6 +11,7 @@ use bdk_shrincs_walkthrough::wallet::{
 use bdk_shrincs_walkthrough::{bump, pay, psbt, today, with_bdk_tx, Payment};
 use bdk_wallet::bitcoin::bip32::{Xpriv, Xpub};
 use bdk_wallet::bitcoin::hashes::Hash;
+use bdk_wallet::bitcoin::psbt::raw::ProprietaryKey;
 use bdk_wallet::bitcoin::secp256k1::Secp256k1;
 use bdk_wallet::bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
 use bdk_wallet::bitcoin::taproot::{ControlBlock, LeafVersion, TapLeafHash};
@@ -365,6 +366,27 @@ fn finish_uses_the_control_block_the_signer_checked() {
     let other = ControlBlock::decode(&other).unwrap();
     unsigned.inputs[0].tap_scripts.insert(other.clone(), leaf);
     assert_eq!(unsigned.inputs[0].tap_scripts.keys().next(), Some(&other));
+
+    let (response, _) = psbt::review_and_sign(&psbt::request(unsigned, &spent, &change), &mut w.signer).unwrap();
+    let (tx, prevouts) = psbt::finish(&response).unwrap();
+    check_spend(&tx, &prevouts).unwrap();
+}
+
+/// A field as `src/psbt.rs` writes it.
+fn demo_field(subtype: u8, key: Vec<u8>) -> ProprietaryKey {
+    ProprietaryKey { prefix: b"shrincs-demo".to_vec(), subtype, key }
+}
+
+#[test]
+fn finish_takes_the_signature_filed_under_the_named_key() {
+    let mut w = world(Policy::Stateful);
+    let candidates = w.candidates();
+    let change = w.watch.add(&w.signer.new_key());
+    let (mut unsigned, spent) = w.build(&candidates, &change);
+    // The first input already carries two signature fields, under keys that sort before and after the real one.
+    for stray in [vec![], vec![0xff; 80]] {
+        unsigned.inputs[0].proprietary.insert(demo_field(psbt::IN_SIGNATURE, stray), vec![0; 548]);
+    }
 
     let (response, _) = psbt::review_and_sign(&psbt::request(unsigned, &spent, &change), &mut w.signer).unwrap();
     let (tx, prevouts) = psbt::finish(&response).unwrap();

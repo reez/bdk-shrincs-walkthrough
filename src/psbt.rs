@@ -146,20 +146,23 @@ pub fn review_and_sign(request: &[u8], signer: &mut Signer) -> Result<(Vec<u8>, 
 
 /// Wallet: turns the signer's answer into a finished transaction. rust-miniscript's finalizer
 /// cannot do this (it skips every leaf that is not version `0xC0`), so the witness is put together
-/// by hand: signature, leaf script, control block. The leaf is looked up the way the signer
-/// checked it, so the two agree on which entry counts. Also returns the outputs being spent.
+/// by hand: signature, leaf script, control block. The signature and the leaf are looked up the
+/// way the signer filed and checked them, so wallet and signer agree on which entries count. Also
+/// returns the outputs being spent.
 pub fn finish(response: &[u8]) -> Result<(Transaction, Vec<TxOut>), String> {
     let mut psbt = Psbt::deserialize(response).map_err(|e| e.to_string())?;
     let mut prevouts = Vec::new();
     for input in &mut psbt.inputs {
         prevouts.push(input.witness_utxo.clone().ok_or("an input has no previous output")?);
-        let signed = input.proprietary.iter().find(|(k, _)| k.prefix == PREFIX && k.subtype == IN_SIGNATURE);
-        let (field, signature) = signed.ok_or("an input has no SHRINCS signature")?;
-        let key: [u8; 48] = field.key.get(..48).and_then(|k| k.try_into().ok()).ok_or("bad key in an input")?;
+        // The signer files its signature under the key the input names, so that is the one to take.
+        let named = input.proprietary.keys().find(|k| k.prefix == PREFIX && k.subtype == IN_KEY_AND_SIZE);
+        let signed = named.and_then(|k| input.proprietary.get_key_value(&field(IN_SIGNATURE, k.key.clone())));
+        let (filed, signature) = signed.ok_or("an input has no SHRINCS signature under the key it names")?;
+        let key: [u8; 48] = filed.key.get(..48).and_then(|k| k.try_into().ok()).ok_or("bad key in an input")?;
         // The entry the signer checked: this key's leaf under this key's control block.
         let lock = Lock::for_key(&key);
         let leaf = (lock.leaf_script.clone(), leaf_version());
-        if field.key[48..] != lock.leaf_hash()[..] || input.tap_scripts.get(&lock.control_block) != Some(&leaf) {
+        if filed.key[48..] != lock.leaf_hash()[..] || input.tap_scripts.get(&lock.control_block) != Some(&leaf) {
             return Err("the signed leaf is not in the PSBT".into());
         }
         let witness = [signature.clone(), lock.leaf_script.to_bytes(), lock.control_block.serialize()];
