@@ -69,7 +69,9 @@ The work mostly has to happen in this order, since each one builds on the one be
      [`bips`](https://github.com/bitcoin/bips).
    - Key derivation has a [draft on HackMD](https://hackmd.io/OMxD8JjmSJ-8q6QueWbiDg), written for
      SLH-DSA keys.
-   - PSBT fields for these keys and signatures have no draft that I know of.
+   - Descriptors and PSBT fields have an early
+     [draft](https://github.com/joseairosa/bitcoin-p2mr-pq/tree/main/doc/p2mr-wallet), not reviewed yet.
+     [nadonet](https://nadonet.sprovoost.nl) builds on it.
    - The P-521 leaf has no draft that I know of. [shrincsnet](https://shrincsnet.com) made its own rules.
 2. [`rust-bitcoin`](https://github.com/rust-bitcoin/rust-bitcoin) needs P2MR, and types for the new PSBT
    fields (step 4). With [`CHECKSIGMUX`](https://github.com/pqc-workgroup/CHECKSIGMUX) it also needs a
