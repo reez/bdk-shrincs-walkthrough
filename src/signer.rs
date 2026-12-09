@@ -53,12 +53,22 @@ pub struct Signer {
     seed: [u8; 32],
     policy: Policy,
     tree: TreeStructure,
+    /// The SHRINCS context string every signature is made under.
+    context: &'static [u8],
     keys: Vec<Key>,
 }
 
 impl Signer {
     pub fn new(seed: [u8; 32], policy: Policy) -> Self {
-        Signer { seed, policy, tree: TreeStructure::from_bytes(TREE).expect("valid tree"), keys: Vec::new() }
+        let tree = TreeStructure::from_bytes(TREE).expect("valid tree");
+        Signer { seed, policy, tree, context: CONTEXT, keys: Vec::new() }
+    }
+
+    /// Signs under another context string than [`CONTEXT`]. No draft fixes one, and a network that
+    /// checks these signatures has picked its own (`crate::shrincsnet` uses an empty one).
+    pub fn with_context(mut self, context: &'static [u8]) -> Self {
+        self.context = context;
+        self
     }
 
     /// Makes the next key and returns its 48-byte public key. Slow (tens of milliseconds on a
@@ -113,7 +123,7 @@ impl Signer {
     /// signs.
     pub fn sign(&mut self, public: &[u8; 48], hash: [u8; 32], expected_bytes: usize) -> Result<Vec<u8>, Refused> {
         self.would_sign(public, &hash, expected_bytes)?;
-        let tree = self.tree;
+        let (tree, context) = (self.tree, self.context);
         let key = self.keys.iter_mut().find(|key| key.public == *public).ok_or(Refused::UnknownKey)?;
         if let Some((_, signature)) = key.signed.iter().find(|(signed, _)| *signed == hash) {
             return Ok(signature.clone());
@@ -122,7 +132,7 @@ impl Signer {
         if let Some(used) = one_time_key {
             key.next_one_time_key = used.checked_add(1);
         }
-        let signature = shrincs_sign(&hash, CONTEXT, &key.secret, one_time_key, None).expect("valid key and counter");
+        let signature = shrincs_sign(&hash, context, &key.secret, one_time_key, None).expect("valid key and counter");
         key.signed.push((hash, signature.clone()));
         Ok(signature)
     }

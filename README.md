@@ -17,6 +17,9 @@ cargo test --workspace
 Needs Rust 1.85 or newer. The tests in [tests/flow.rs](tests/flow.rs) check the errors and signature
 sizes that `cargo run` prints.
 
+`cargo run --example shrincsnet` sends one spend to [shrincsnet](https://shrincsnet.com), a prototype
+signet, for its node to check.
+
 ## What works
 
 - [`rust-bitcoin`](https://github.com/rust-bitcoin/rust-bitcoin) builds the `0xC2` leaf script, the control
@@ -94,7 +97,8 @@ before it uses up a one-time key.
   verifier and assume the [BIP-341](https://github.com/bitcoin/bips/blob/master/bip-0341.mediawiki)
   signature hash is unchanged. The demo follows the `0xC2` draft as it was at `ab78e53e`. Its successor,
   [`CHECKSIGMUX`](https://github.com/pqc-workgroup/CHECKSIGMUX), puts the key's flag byte into that hash
-  and leaves the flags to other BIPs.
+  and leaves the flags to other BIPs. `cargo run --example shrincsnet` makes one by shrincsnet's rules,
+  and its prototype node checks that one.
 - The signer isn't a real device, it's code in the same program, and the PSBT fields it uses to talk to
   the wallet ([src/psbt.rs](src/psbt.rs)) and the way it makes keys are made up.
 - SHRINCS itself is a Rust port written for this demo ([shrincs/](shrincs)), pinned to

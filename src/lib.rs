@@ -13,8 +13,12 @@
 //!
 //! [`with_bdk_tx`] builds the payment and its fee bump once more, with `bdk_tx` and no `Wallet`.
 //! `examples/bdk_tx.rs` runs it.
+//!
+//! [`shrincsnet`] makes the spend the way shrincsnet's node wants it. `examples/shrincsnet.rs`
+//! sends it there.
 
 pub mod psbt;
+pub mod shrincsnet;
 pub mod signer;
 pub mod today;
 pub mod wallet;
