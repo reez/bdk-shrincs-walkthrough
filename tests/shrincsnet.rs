@@ -1,18 +1,23 @@
-//! `src/shrincsnet.rs` with no network: the lock, the hash, the spend, and every way the check
-//! refuses one. Whether shrincsnet's node agrees is what `cargo run --example shrincsnet` shows.
+//! `src/shrincsnet.rs` with no network: the lock, the hash, a spend through each of the two leaves,
+//! and every way the check refuses one. Whether shrincsnet's node agrees is what
+//! `cargo run --example shrincsnet` shows.
+//!
+//! A rule that holds for both leaves is tested on both ([`LEAVES`]).
 
 use bdk_shrincs_walkthrough::shrincsnet::{
-    build_payment, check_spend, hash_to_sign, spend, Coin, Lock, CONTEXT, SHRINCS_KEY_TYPE,
+    build_payment, check_spend, hash_to_sign, spend_p521, spend_shrincs, Coin, Leaf, Lock, CONTEXT,
+    P521_SIGNATURE_BYTES, SHRINCS_KEY_TYPE,
 };
-use bdk_shrincs_walkthrough::signer::{Policy, Signer};
+use bdk_shrincs_walkthrough::signer::{Policy, Refused, Signer};
 use bdk_shrincs_walkthrough::wallet;
-use bdk_wallet::bitcoin::hashes::Hash;
+use bdk_wallet::bitcoin::hashes::{sha256, Hash};
 use bdk_wallet::bitcoin::opcodes::all::OP_CHECKSIG;
 use bdk_wallet::bitcoin::script::Builder;
 use bdk_wallet::bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
-use bdk_wallet::bitcoin::taproot::{LeafVersion, TapLeafHash, TapNodeHash};
+use bdk_wallet::bitcoin::taproot::{self, LeafVersion, TapLeafHash};
 use bdk_wallet::bitcoin::{
-    Amount, FeeRate, Network, OutPoint, ScriptBuf, Transaction, TxOut, Txid, Witness, WitnessProgram, WitnessVersion,
+    Amount, FeeRate, Network, OutPoint, ScriptBuf, Transaction, TxOut, Txid, Weight, Witness, WitnessProgram,
+    WitnessVersion, XOnlyPublicKey,
 };
 use bdk_wallet::{KeychainKind, Wallet};
 
@@ -25,29 +30,73 @@ fn rate() -> FeeRate {
     FeeRate::from_sat_per_vb(5).unwrap()
 }
 
-fn leaf_version() -> LeafVersion {
-    LeafVersion::from_consensus(0xC2).unwrap()
+/// The leaf a spend goes through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Through {
+    P521,
+    Shrincs,
+}
+use Through::{Shrincs, P521};
+
+const LEAVES: [Through; 2] = [P521, Shrincs];
+
+impl Through {
+    fn version(self) -> u8 {
+        match self {
+            P521 => 0xC4,
+            Shrincs => 0xC2,
+        }
+    }
+
+    /// What a signature in this leaf commits to by shrincsnet's rules: the hash type and `key_version`.
+    fn rules(self) -> (TapSighashType, u8) {
+        match self {
+            P521 => (TapSighashType::Default, 0),
+            Shrincs => (TapSighashType::All, SHRINCS_KEY_TYPE),
+        }
+    }
+
+    fn other(self) -> Through {
+        match self {
+            P521 => Shrincs,
+            Shrincs => P521,
+        }
+    }
+
+    fn not_valid(self) -> String {
+        let scheme = if self == P521 { "P-521" } else { "SHRINCS" };
+        format!("the {scheme} signature of input 0 is not valid for this transaction")
+    }
 }
 
-fn leaf_hash(leaf_script: &ScriptBuf) -> TapLeafHash {
-    TapLeafHash::from_script(leaf_script, leaf_version())
+/// The BIP-341 tagged hash, worked out here and not by rust-bitcoin's taproot code.
+fn tagged(tag: &str, data: &[u8]) -> [u8; 32] {
+    let tag = sha256::Hash::hash(tag.as_bytes()).to_byte_array();
+    sha256::Hash::hash(&[&tag[..], &tag, data].concat()).to_byte_array()
 }
 
-/// A P2MR output for a tree of `leaf_script` twice, and the control block to spend it, worked out
-/// here and not by the code under test.
-fn tree_of_two(leaf_script: &ScriptBuf) -> (ScriptBuf, Vec<u8>) {
-    let leaf = leaf_hash(leaf_script);
-    let root = TapNodeHash::from_node_hashes(leaf.into(), leaf.into());
-    let control_block = [&[0xC3][..], leaf.as_byte_array()].concat();
-    (p2mr(root.as_byte_array()), control_block)
+/// The hash of a leaf whose script is shorter than 253 bytes.
+fn leaf_hash(version: u8, script: &ScriptBuf) -> [u8; 32] {
+    tagged("TapLeaf", &[&[version, script.len() as u8][..], script.as_bytes()].concat())
+}
+
+fn branch_hash(a: [u8; 32], b: [u8; 32]) -> [u8; 32] {
+    let (low, high) = if a <= b { (a, b) } else { (b, a) };
+    tagged("TapBranch", &[low, high].concat())
 }
 
 fn p2mr(root: &[u8; 32]) -> ScriptBuf {
     ScriptBuf::new_witness_program(&WitnessProgram::new(WitnessVersion::V2, root).unwrap())
 }
 
-/// An ordinary BDK wallet, a signer for shrincsnet, a coin on its first key and a lock for change
-/// on its second.
+/// A P2MR output for a tree of `script` twice under `version`, and the control block to spend it.
+fn tree_of_two(version: u8, script: &ScriptBuf) -> (ScriptBuf, Vec<u8>) {
+    let leaf = leaf_hash(version, script);
+    (p2mr(&branch_hash(leaf, leaf)), [&[version | 1][..], &leaf].concat())
+}
+
+/// An ordinary BDK wallet, a signer for shrincsnet, a coin on its first pair of keys and a lock for
+/// change on its second.
 struct World {
     host: Wallet,
     signer: Signer,
@@ -55,11 +104,15 @@ struct World {
     change: Lock,
 }
 
+fn new_lock(signer: &mut Signer) -> Lock {
+    Lock::for_keys(&signer.new_p521_key(), &signer.new_key())
+}
+
 fn world_with(signer: Signer) -> World {
     let host = Wallet::create(EXTERNAL, INTERNAL).network(Network::Signet).create_wallet_no_persist().unwrap();
     let mut signer = signer;
-    let lock = Lock::for_key(&signer.new_key());
-    let change = Lock::for_key(&signer.new_key());
+    let lock = new_lock(&mut signer);
+    let change = new_lock(&mut signer);
     let outpoint = OutPoint { txid: Txid::from_byte_array([7; 32]), vout: 0 };
     let coin = Coin { outpoint, txout: TxOut { value: COIN, script_pubkey: lock.script_pubkey.clone() }, lock };
     World { host, signer, coin, change }
@@ -74,30 +127,74 @@ impl World {
         self.host.peek_address(KeychainKind::External, 0).script_pubkey()
     }
 
-    fn spend(&mut self) -> Result<(Transaction, Amount), String> {
+    fn leaf(&self, through: Through) -> &Leaf {
+        match through {
+            P521 => &self.coin.lock.p521_leaf,
+            Shrincs => &self.coin.lock.shrincs_leaf,
+        }
+    }
+
+    fn spend_at(
+        &mut self,
+        through: Through,
+        amount: Amount,
+        fee_rate: FeeRate,
+    ) -> Result<(Transaction, Amount), String> {
         let pay_to = self.pay_to();
-        spend(&mut self.host, &mut self.signer, &self.coin, pay_to, PAY, &self.change, rate())
+        match through {
+            P521 => spend_p521(&mut self.host, &self.signer, &self.coin, pay_to, amount, &self.change, fee_rate),
+            Shrincs => {
+                spend_shrincs(&mut self.host, &mut self.signer, &self.coin, pay_to, amount, &self.change, fee_rate)
+            }
+        }
+    }
+
+    fn spend(&mut self, through: Through) -> Result<(Transaction, Amount), String> {
+        self.spend_at(through, PAY, rate())
     }
 
     fn prevouts(&self) -> Vec<TxOut> {
         vec![self.coin.txout.clone()]
     }
 
+    fn keys_left(&self) -> u128 {
+        self.signer.one_time_keys_left(&self.coin.lock.shrincs_key)
+    }
+
     /// The spend put together step by step, so that a test can have one thing wrong and the rest
-    /// right: the coin as the test left it, and a signature over a hash with `key_version` in it.
-    fn spend_by_hand(&mut self, key_version: u8) -> Transaction {
-        let size = self.signer.next_signature_size(&self.coin.lock.key).unwrap();
+    /// right: the coin as the test left it, and a signature over a hash with `hash_type` and
+    /// `key_version` in it. The hash type byte follows the signature unless it is the default, or
+    /// always in the SHRINCS leaf.
+    fn by_hand(&mut self, through: Through, hash_type: TapSighashType, key_version: u8) -> Transaction {
+        let lock = self.coin.lock.clone();
+        let (size, weight) = match through {
+            P521 => (P521_SIGNATURE_BYTES, lock.p521_satisfaction_weight()),
+            Shrincs => {
+                let size = self.signer.next_signature_size(&lock.shrincs_key).unwrap();
+                (size, lock.shrincs_satisfaction_weight(size))
+            }
+        };
         let pay_to = self.pay_to();
-        let psbt = build_payment(&mut self.host, &self.coin, size, pay_to, PAY, &self.change, rate()).unwrap();
+        let psbt = build_payment(&mut self.host, &self.coin, weight, pay_to, PAY, &self.change, rate()).unwrap();
         let mut tx = psbt.unsigned_tx;
-        let leaf = leaf_hash(&self.coin.lock.leaf_script);
-        let hash = hash_to_sign(&tx, 0, &self.prevouts(), leaf, key_version).unwrap();
-        let mut signature = self.signer.sign(&self.coin.lock.key, hash, size).unwrap();
-        signature.push(TapSighashType::All as u8);
-        let lock = &self.coin.lock;
-        tx.input[0].witness =
-            Witness::from_slice(&[signature, lock.leaf_script.to_bytes(), lock.control_block.to_vec()]);
+        let leaf = self.leaf(through).clone();
+        let leaf_hash = TapLeafHash::from_byte_array(leaf_hash(through.version(), &leaf.script));
+        let hash = hash_to_sign(&tx, 0, &self.prevouts(), leaf_hash, hash_type, key_version).unwrap();
+        let mut signature = match through {
+            P521 => self.signer.sign_p521(&lock.p521_key, hash).unwrap().to_vec(),
+            Shrincs => self.signer.sign(&lock.shrincs_key, hash, size).unwrap(),
+        };
+        if through == Shrincs || hash_type != TapSighashType::Default {
+            signature.push(hash_type as u8);
+        }
+        tx.input[0].witness = Witness::from_slice(&[signature, leaf.script.to_bytes(), leaf.control_block.to_vec()]);
         tx
+    }
+
+    /// [`World::by_hand`] by shrincsnet's rules for the leaf.
+    fn by_the_rules(&mut self, through: Through) -> Transaction {
+        let (hash_type, key_version) = through.rules();
+        self.by_hand(through, hash_type, key_version)
     }
 }
 
@@ -110,163 +207,323 @@ fn with_witness(tx: &Transaction, change: impl FnOnce(&mut Vec<Vec<u8>>)) -> Tra
     tx
 }
 
+fn witness(tx: &Transaction) -> Vec<Vec<u8>> {
+    tx.input[0].witness.iter().map(<[u8]>::to_vec).collect()
+}
+
+/// The fee is the rate's for the transaction as it ended up, or a sat or two more: at 5 sat/vB
+/// `bdk_wallet` sets 925 sats for the 739 weight units of the P-521 spend, where the rate asks 924.
+fn pays_the_rate(tx: &Transaction, fee: Amount) {
+    let asked = rate().fee_wu(tx.weight()).unwrap();
+    assert!(asked <= fee && fee <= asked + Amount::from_sat(2), "{fee} for {asked}");
+}
+
+fn refuses(tx: &Transaction, prevouts: &[TxOut], expected: &str, name: &str) {
+    assert_eq!(check_spend(tx, prevouts), Err(expected.to_string()), "{name}");
+}
+
 #[test]
-fn the_lock_is_a_p2mr_output_of_two_leaves() {
+fn the_lock_is_a_p2mr_output_of_a_p521_leaf_and_a_shrincs_leaf() {
     let world = world();
     let lock = &world.coin.lock;
 
-    // The leaf script is the one `cargo run` locks to.
-    assert_eq!(lock.leaf_script, wallet::Lock::for_key(&lock.key).leaf_script);
-    let expected = Builder::new()
-        .push_slice::<[u8; 49]>([&[SHRINCS_KEY_TYPE][..], &lock.key].concat().try_into().unwrap())
+    // The everyday leaf: a push of the 66-byte key, then OP_CHECKSIG.
+    let p521_script = Builder::new().push_slice(lock.p521_key).push_opcode(OP_CHECKSIG).into_script();
+    assert_eq!(lock.p521_leaf.script, p521_script);
+    assert_eq!((p521_script.len(), p521_script.as_bytes()[0]), (68, 66));
+
+    // The backup leaf is the script `cargo run` locks to.
+    let shrincs_script = Builder::new()
+        .push_slice::<[u8; 49]>([&[SHRINCS_KEY_TYPE][..], &lock.shrincs_key].concat().try_into().unwrap())
         .push_opcode(OP_CHECKSIG)
         .into_script();
-    assert_eq!(lock.leaf_script, expected);
+    assert_eq!(lock.shrincs_leaf.script, shrincs_script);
+    assert_eq!(lock.shrincs_leaf.script, wallet::Lock::for_key(&lock.shrincs_key).leaf_script);
 
-    // OP_2, then a push of the 32-byte root of a tree with that leaf twice.
-    let (script_pubkey, control_block) = tree_of_two(&lock.leaf_script);
-    assert_eq!(lock.script_pubkey, script_pubkey);
+    // OP_2, then a push of the 32-byte root of the two leaves, each under its own version.
+    let (p521, shrincs) = (leaf_hash(0xC4, &p521_script), leaf_hash(0xC2, &shrincs_script));
+    assert_eq!(lock.script_pubkey, p2mr(&branch_hash(p521, shrincs)));
     assert_eq!(lock.script_pubkey.as_bytes()[..2], [0x52, 0x20]);
     assert_eq!(lock.script_pubkey.len(), 34);
-    assert_eq!(lock.control_block.to_vec(), control_block);
     assert!(lock.address().to_string().starts_with("tb1z"), "{}", lock.address());
 
-    // Nothing of the P2TR output `cargo run` makes for the same key.
-    assert_ne!(lock.script_pubkey, wallet::Lock::for_key(&lock.key).script_pubkey);
+    // Each control block: the leaf's version with its lowest bit set, then the other leaf.
+    assert_eq!((lock.p521_leaf.version, lock.shrincs_leaf.version), (0xC4, 0xC2));
+    assert_eq!(lock.p521_leaf.control_block.to_vec(), [&[0xC5][..], &shrincs].concat());
+    assert_eq!(lock.shrincs_leaf.control_block.to_vec(), [&[0xC3][..], &p521].concat());
+
+    // Nothing of the P2TR output `cargo run` makes for the same key, and another lock for other keys.
+    assert_ne!(lock.script_pubkey, wallet::Lock::for_key(&lock.shrincs_key).script_pubkey);
+    assert_ne!(lock.script_pubkey, world.change.script_pubkey);
+    assert_ne!(lock.p521_key, world.change.p521_key);
 }
 
 #[test]
 fn the_hash_is_rust_bitcoins_with_the_key_version_set() {
+    for through in LEAVES {
+        let mut world = world();
+        let (tx, _) = world.spend(through).unwrap();
+        let prevouts = world.prevouts();
+        let version = LeafVersion::from_consensus(through.version()).unwrap();
+        let leaf = TapLeafHash::from_script(&world.leaf(through).script, version);
+        assert_eq!(leaf.to_byte_array(), leaf_hash(through.version(), &world.leaf(through).script));
+
+        for hash_type in [TapSighashType::Default, TapSighashType::All] {
+            let by_rust_bitcoin = SighashCache::new(&tx)
+                .taproot_script_spend_signature_hash(0, &Prevouts::All(&prevouts), leaf, hash_type)
+                .unwrap()
+                .to_byte_array();
+            assert_eq!(hash_to_sign(&tx, 0, &prevouts, leaf, hash_type, 0).unwrap(), by_rust_bitcoin);
+
+            let flagged = hash_to_sign(&tx, 0, &prevouts, leaf, hash_type, SHRINCS_KEY_TYPE).unwrap();
+            assert_ne!(flagged, by_rust_bitcoin);
+            assert_ne!(flagged, hash_to_sign(&tx, 0, &prevouts, leaf, hash_type, 0x03).unwrap());
+        }
+    }
+}
+
+/// The P-521 leaf needs nothing set by hand in the hash: its signature is one of the hash
+/// rust-bitcoin writes for a leaf of version `0xC4`.
+#[test]
+fn the_p521_signature_is_of_rust_bitcoins_own_hash() {
     let mut world = world();
-    let (tx, _) = world.spend().unwrap();
-    let prevouts = world.prevouts();
-    let leaf = leaf_hash(&world.coin.lock.leaf_script);
-
-    let by_rust_bitcoin = SighashCache::new(&tx)
-        .taproot_script_spend_signature_hash(0, &Prevouts::All(&prevouts), leaf, TapSighashType::All)
-        .unwrap()
-        .to_byte_array();
-    assert_eq!(hash_to_sign(&tx, 0, &prevouts, leaf, 0).unwrap(), by_rust_bitcoin);
-
-    let flagged = hash_to_sign(&tx, 0, &prevouts, leaf, SHRINCS_KEY_TYPE).unwrap();
-    assert_ne!(flagged, by_rust_bitcoin);
-    assert_ne!(flagged, hash_to_sign(&tx, 0, &prevouts, leaf, 0x03).unwrap());
+    let (tx, _) = world.spend(P521).unwrap();
+    let leaf = TapLeafHash::from_script(&world.coin.lock.p521_leaf.script, LeafVersion::from_consensus(0xC4).unwrap());
+    let hash = SighashCache::new(&tx)
+        .taproot_script_spend_signature_hash(0, &Prevouts::All(&world.prevouts()), leaf, TapSighashType::Default)
+        .unwrap();
+    assert!(p521_schnorr::verify(&world.coin.lock.p521_key, hash.as_byte_array(), &witness(&tx)[0]));
 }
 
 #[test]
-fn a_spend_passes_the_check_and_pays_the_rate() {
-    let mut world = world();
-    let (tx, fee) = world.spend().unwrap();
-    assert_eq!(check_spend(&tx, &world.prevouts()), Ok(fee));
+fn a_spend_through_each_leaf_passes_the_check_and_pays_the_rate() {
+    // P-521: the signature. SHRINCS: a first stateful signature and its hash type byte. Then the
+    // leaf script and the control block.
+    for (through, sizes) in [(P521, [132, 68, 33]), (Shrincs, [548 + 1, 51, 33])] {
+        let mut world = world();
+        let left = world.keys_left();
+        let (tx, fee) = world.spend(through).unwrap();
+        assert_eq!(check_spend(&tx, &world.prevouts()), Ok(fee), "{through:?}");
+        // Only the SHRINCS leaf uses up a one-time key.
+        assert_eq!(left - world.keys_left(), if through == Shrincs { 1 } else { 0 }, "{through:?}");
+        assert_eq!(witness(&tx).iter().map(Vec::len).collect::<Vec<_>>(), sizes, "{through:?}");
+        assert_eq!(witness(&tx)[2][0], through.version() | 1);
 
-    // A first stateful signature and its hash type byte, the leaf script, the control block.
-    let sizes: Vec<usize> = tx.input[0].witness.iter().map(<[u8]>::len).collect();
-    assert_eq!(sizes, [548 + 1, 51, 33]);
-    assert_eq!(tx.input[0].witness.iter().next().unwrap().last(), Some(&0x01));
+        assert_eq!(tx.output[0], TxOut { value: PAY, script_pubkey: world.pay_to() });
+        assert_eq!(tx.output[1].script_pubkey, world.change.script_pubkey);
+        assert_eq!(tx.output.len(), 2);
 
-    assert_eq!(tx.output[0], TxOut { value: PAY, script_pubkey: world.pay_to() });
-    assert_eq!(tx.output[1].script_pubkey, world.change.script_pubkey);
-    assert_eq!(tx.output.len(), 2);
-
-    // BDK set the fee for exactly the witness the spend has.
-    assert_eq!(fee, rate().fee_wu(tx.weight()).unwrap());
-    assert_eq!(world.spend_by_hand(SHRINCS_KEY_TYPE).input[0].witness.len(), 3);
+        pays_the_rate(&tx, fee);
+        assert_eq!(world.by_the_rules(through).input[0].witness.len(), 3);
+    }
+    assert_eq!(witness(&world().spend(Shrincs).unwrap().0)[0].last(), Some(&0x01));
 }
 
+/// BDK counted exactly the witness the spend has, whichever leaf and whichever SHRINCS signature.
+/// At 4 sat/vB a weight unit costs one sat, so the fee in sats is the weight BDK set it for.
 #[test]
-fn a_stateless_spend_passes_too() {
-    let mut world = world();
-    world.signer.restore_from_seed();
-    let (tx, fee) = world.spend().unwrap();
-    assert_eq!(check_spend(&tx, &world.prevouts()), Ok(fee));
-    assert_eq!(tx.input[0].witness.iter().next().unwrap().len(), 5777 + 1);
-    assert_eq!(fee, rate().fee_wu(tx.weight()).unwrap());
+fn bdk_sets_the_fee_for_the_weight_the_spend_has() {
+    let a_sat_a_weight_unit = FeeRate::from_sat_per_vb(4).unwrap();
+    for (through, restored, weight) in
+        [(P521, false, 739), (P521, true, 739), (Shrincs, false, 1141), (Shrincs, true, 6370)]
+    {
+        let mut world = world();
+        if restored {
+            world.signer.restore_from_seed();
+        }
+        let (tx, fee) = world.spend_at(through, PAY, a_sat_a_weight_unit).unwrap();
+        assert_eq!(tx.weight().to_wu(), weight, "{through:?}");
+        assert_eq!(fee.to_sat(), weight, "{through:?}");
+    }
 }
 
-/// One thing wrong at a time, and the rest of the spend right.
+/// The weight BDK is given for the P-521 leaf is a number the wallet knows before any signer is
+/// there, and it is the weight of the witness the spend ends up with. The SHRINCS leaf's depends on
+/// a size only the signer has.
+#[test]
+fn the_p521_weight_needs_no_signer() {
+    let mut world = world();
+    let lock = world.coin.lock.clone();
+    let witness_weight = |tx: &Transaction| {
+        let mut bare = tx.clone();
+        bare.input[0].witness = Witness::new();
+        // Less the two bytes of marker and flag, and the count of witness items.
+        tx.weight() - bare.weight() - Weight::from_wu(3)
+    };
+
+    assert_eq!(lock.p521_satisfaction_weight(), Weight::from_wu(133 + 69 + 34));
+    let (tx, _) = world.spend(P521).unwrap();
+    assert_eq!(witness_weight(&tx), lock.p521_satisfaction_weight());
+
+    // The same lock on a wallet with no signer at all: it is a function of the lock alone.
+    assert_eq!(Lock::for_keys(&lock.p521_key, &lock.shrincs_key).p521_satisfaction_weight().to_wu(), 236);
+
+    let size = world.signer.next_signature_size(&lock.shrincs_key).unwrap();
+    let (tx, _) = world.spend(Shrincs).unwrap();
+    assert_eq!(witness_weight(&tx), lock.shrincs_satisfaction_weight(size));
+    assert_ne!(lock.shrincs_satisfaction_weight(size), lock.shrincs_satisfaction_weight(size + 1));
+}
+
+/// A signer restored from its seed signs statelessly: the backup spend grows to 5778 bytes, and the
+/// everyday spend stays what it was.
+#[test]
+fn a_restored_signer_changes_the_shrincs_spend_only() {
+    for (through, size) in [(P521, 132), (Shrincs, 5777 + 1)] {
+        let mut world = world();
+        world.signer.restore_from_seed();
+        let (tx, fee) = world.spend(through).unwrap();
+        assert_eq!(check_spend(&tx, &world.prevouts()), Ok(fee), "{through:?}");
+        assert_eq!(witness(&tx)[0].len(), size, "{through:?}");
+        pays_the_rate(&tx, fee);
+    }
+}
+
+/// What the example does: the change of a spend through one leaf is spent through the other.
+#[test]
+fn the_change_of_one_spend_is_the_coin_of_the_next() {
+    for first in LEAVES {
+        let mut world = world();
+        let (tx, fee) = world.spend(first).unwrap();
+        let change = Coin::paid_by(&tx, &world.change).expect("a change output");
+        assert_eq!(change.outpoint, OutPoint { txid: tx.compute_txid(), vout: 1 });
+        assert_eq!(change.txout.value, COIN - PAY - fee);
+        assert!(Coin::paid_by(&tx, &world.coin.lock).is_none());
+
+        world.coin = change;
+        world.change = new_lock(&mut world.signer);
+        let (next, next_fee) = world.spend_at(first.other(), Amount::from_sat(20_000), rate()).unwrap();
+        assert_eq!(check_spend(&next, &world.prevouts()), Ok(next_fee), "{first:?} first");
+        assert_eq!(next.input[0].previous_output.txid, tx.compute_txid());
+        // The first spend's check does not take the second coin's amount and script for its own.
+        assert!(check_spend(&next, &[TxOut { value: COIN, ..world.coin.txout.clone() }]).is_err());
+    }
+}
+
+/// One thing wrong at a time, and the rest of the spend right. Every row is tried on both leaves.
 #[test]
 fn the_check_refuses_a_spend_with_one_thing_wrong() {
+    for through in LEAVES {
+        let mut world = world();
+        let tx = world.by_the_rules(through);
+        let prevouts = world.prevouts();
+        assert!(check_spend(&tx, &prevouts).is_ok());
+        let not_valid = through.not_valid();
+        let (not_valid, control_byte) = (not_valid.as_str(), through.version() | 1);
+        let commit = "the output does not commit to this leaf";
+        let control_block = "the control block is not one byte and a Merkle branch";
+
+        let mut scriptsig = tx.clone();
+        scriptsig.input[0].script_sig = ScriptBuf::from_bytes(vec![0x51]);
+        let mut paid_elsewhere = tx.clone();
+        paid_elsewhere.output[0].value -= Amount::from_sat(1);
+        let p2tr = wallet::Lock::for_key(&world.coin.lock.shrincs_key).script_pubkey;
+        let p2tr = vec![TxOut { script_pubkey: p2tr, ..prevouts[0].clone() }];
+        let mut worth_more = prevouts.clone();
+        worth_more[0].value += Amount::from_sat(1);
+
+        let cases: Vec<(&str, Transaction, Vec<TxOut>, &str)> = vec![
+            ("a signature with one bit changed", with_witness(&tx, |w| w[0][100] ^= 1), prevouts.clone(), not_valid),
+            ("its first bit changed", with_witness(&tx, |w| w[0][0] ^= 0x80), prevouts.clone(), not_valid),
+            ("an output changed after signing", paid_elsewhere, prevouts.clone(), not_valid),
+            ("a coin worth one sat more", tx.clone(), worth_more, not_valid),
+            (
+                "leaf version 0xC0",
+                with_witness(&tx, |w| w[2][0] = 0xC1),
+                prevouts.clone(),
+                "the leaf version is not 0xC2 or 0xC4",
+            ),
+            (
+                "leaf version 0xC6",
+                with_witness(&tx, |w| w[2][0] = 0xC7),
+                prevouts.clone(),
+                "the leaf version is not 0xC2 or 0xC4",
+            ),
+            (
+                "the version's lowest bit not set",
+                with_witness(&tx, |w| w[2][0] &= 0xFE),
+                prevouts.clone(),
+                "the leaf version is not 0xC2 or 0xC4",
+            ),
+            // The script and the branch are right, under the other leaf's version.
+            (
+                "the other leaf's version",
+                with_witness(&tx, |w| w[2][0] = through.other().version() | 1),
+                prevouts.clone(),
+                commit,
+            ),
+            ("another leaf beside it", with_witness(&tx, |w| w[2][1] ^= 1), prevouts.clone(), commit),
+            ("another leaf script", with_witness(&tx, |w| w[1][10] ^= 1), prevouts.clone(), commit),
+            ("a control block cut short", with_witness(&tx, |w| w[2].truncate(20)), prevouts.clone(), control_block),
+            ("no control block", with_witness(&tx, |w| w[2].clear()), prevouts.clone(), control_block),
+            (
+                "a Merkle branch of 129 levels",
+                with_witness(&tx, |w| w[2] = [&[control_byte][..], &[0; 32 * 129]].concat()),
+                prevouts.clone(),
+                control_block,
+            ),
+            (
+                "a witness of two items",
+                with_witness(&tx, |w| {
+                    w.remove(0);
+                }),
+                prevouts.clone(),
+                "the witness must be: signature, leaf script, control block",
+            ),
+            (
+                "a witness of four items",
+                with_witness(&tx, |w| w.insert(0, vec![])),
+                prevouts.clone(),
+                "the witness must be: signature, leaf script, control block",
+            ),
+            ("a scriptSig", scriptsig, prevouts.clone(), "the scriptSig is not empty"),
+            ("a P2TR output", tx.clone(), p2tr, "not a P2MR output"),
+        ];
+        for (name, tx, prevouts, expected) in cases {
+            refuses(&tx, &prevouts, expected, &format!("{through:?}: {name}"));
+        }
+    }
+}
+
+/// The size and the last byte of the signature, which the two leaves read differently.
+#[test]
+fn the_check_refuses_a_signature_of_the_wrong_shape() {
     let mut world = world();
-    let tx = world.spend_by_hand(SHRINCS_KEY_TYPE);
     let prevouts = world.prevouts();
-    assert!(check_spend(&tx, &prevouts).is_ok());
-    let not_valid = "the SHRINCS signature of input 0 is not valid for this transaction";
+    let p521 = world.by_the_rules(P521);
+    let shrincs = world.by_the_rules(Shrincs);
+    let (p521_signature, shrincs_signature) = (witness(&p521)[0].clone(), witness(&shrincs)[0].clone());
+    let (p521_not_valid, shrincs_not_valid) = (P521.not_valid(), Shrincs.not_valid());
+    let ends = "the signature does not end in the SIGHASH_ALL byte";
+    let size = "the P-521 signature is not 132 bytes";
+    let pop = |w: &mut Vec<Vec<u8>>| {
+        w[0].pop();
+    };
 
-    let mut scriptsig = tx.clone();
-    scriptsig.input[0].script_sig = ScriptBuf::from_bytes(vec![0x51]);
-    let mut paid_elsewhere = tx.clone();
-    paid_elsewhere.output[0].value -= Amount::from_sat(1);
-    let p2tr =
-        vec![TxOut { script_pubkey: wallet::Lock::for_key(&world.coin.lock.key).script_pubkey, ..prevouts[0].clone() }];
-
-    let cases: Vec<(&str, Transaction, Vec<TxOut>, &str)> = vec![
-        ("a signature with one bit changed", with_witness(&tx, |w| w[0][100] ^= 1), prevouts.clone(), not_valid),
-        ("an output changed after signing", paid_elsewhere, prevouts.clone(), not_valid),
+    let cases: Vec<(&str, Transaction, &str)> = vec![
+        ("SHRINCS: no hash type byte", with_witness(&shrincs, pop), ends),
+        ("SHRINCS: the default hash type", with_witness(&shrincs, |w| *w[0].last_mut().unwrap() = 0x00), ends),
+        ("SHRINCS: another hash type", with_witness(&shrincs, |w| *w[0].last_mut().unwrap() = 0x03), ends),
+        ("SHRINCS: an empty signature", with_witness(&shrincs, |w| w[0].clear()), "the signature is empty"),
+        ("SHRINCS: the hash type byte twice", with_witness(&shrincs, |w| w[0].push(0x01)), &shrincs_not_valid),
+        ("SHRINCS: the P-521 leaf's signature", with_witness(&shrincs, |w| w[0] = p521_signature.clone()), ends),
         (
-            "no hash type byte",
-            with_witness(&tx, |w| {
-                w[0].pop();
-            }),
-            prevouts.clone(),
-            "the signature does not end in the SIGHASH_ALL byte",
+            "SHRINCS: the P-521 leaf's signature and a hash type",
+            with_witness(&shrincs, |w| w[0] = [&p521_signature[..], &[0x01]].concat()),
+            &shrincs_not_valid,
         ),
+        ("P-521: a byte short", with_witness(&p521, pop), size),
+        ("P-521: a zero byte after it", with_witness(&p521, |w| w[0].push(0x00)), size),
+        ("P-521: a hash type byte after it", with_witness(&p521, |w| w[0].push(0x01)), size),
+        ("P-521: an empty signature", with_witness(&p521, |w| w[0].clear()), size),
+        ("P-521: the SHRINCS leaf's signature", with_witness(&p521, |w| w[0] = shrincs_signature.clone()), size),
         (
-            "the default hash type",
-            with_witness(&tx, |w| *w[0].last_mut().unwrap() = 0x00),
-            prevouts.clone(),
-            "the signature does not end in the SIGHASH_ALL byte",
+            "P-521: the first 132 bytes of the SHRINCS leaf's signature",
+            with_witness(&p521, |w| w[0] = shrincs_signature[..132].to_vec()),
+            &p521_not_valid,
         ),
-        (
-            "another hash type",
-            with_witness(&tx, |w| *w[0].last_mut().unwrap() = 0x03),
-            prevouts.clone(),
-            "the signature does not end in the SIGHASH_ALL byte",
-        ),
-        ("an empty signature", with_witness(&tx, |w| w[0].clear()), prevouts.clone(), "the signature is empty"),
-        ("leaf version 0xC0", with_witness(&tx, |w| w[2][0] = 0xC1), prevouts.clone(), "the leaf version is not 0xC2"),
-        (
-            "another leaf beside it",
-            with_witness(&tx, |w| w[2][1] ^= 1),
-            prevouts.clone(),
-            "the output does not commit to this leaf",
-        ),
-        (
-            "another leaf script",
-            with_witness(&tx, |w| w[1][10] ^= 1),
-            prevouts.clone(),
-            "the output does not commit to this leaf",
-        ),
-        (
-            "a control block cut short",
-            with_witness(&tx, |w| w[2].truncate(20)),
-            prevouts.clone(),
-            "the control block is not one byte and a Merkle branch",
-        ),
-        (
-            "no control block",
-            with_witness(&tx, |w| w[2].clear()),
-            prevouts.clone(),
-            "the control block is not one byte and a Merkle branch",
-        ),
-        (
-            "a witness of two items",
-            with_witness(&tx, |w| {
-                w.remove(0);
-            }),
-            prevouts.clone(),
-            "the witness must be: signature, leaf script, control block",
-        ),
-        (
-            "a Merkle branch of 129 levels",
-            with_witness(&tx, |w| w[2] = [&[0xC3][..], &[0; 32 * 129]].concat()),
-            prevouts.clone(),
-            "the control block is not one byte and a Merkle branch",
-        ),
-        ("a scriptSig", scriptsig, prevouts.clone(), "the scriptSig is not empty"),
-        ("a P2TR output", tx.clone(), p2tr, "not a P2MR output"),
     ];
-    for (name, tx, prevouts, expected) in cases {
-        assert_eq!(check_spend(&tx, &prevouts), Err(expected.to_string()), "{name}");
+    for (name, tx, expected) in cases {
+        refuses(&tx, &prevouts, expected, name);
     }
 }
 
@@ -274,15 +531,14 @@ fn the_check_refuses_a_spend_with_one_thing_wrong() {
 /// about this spend is right: the output commits to the leaf, and the signature is valid.
 #[test]
 fn the_check_refuses_a_tree_of_one_leaf() {
-    let mut world = world();
-    let leaf = leaf_hash(&world.coin.lock.leaf_script);
-    world.coin.lock.script_pubkey = p2mr(leaf.as_byte_array());
-    world.coin.txout.script_pubkey = world.coin.lock.script_pubkey.clone();
-    let tx = with_witness(&world.spend_by_hand(SHRINCS_KEY_TYPE), |w| w[2].truncate(1));
-    assert_eq!(
-        check_spend(&tx, &world.prevouts()),
-        Err("the tree has a single leaf, which anyone can spend: no script would run".into())
-    );
+    for through in LEAVES {
+        let mut world = world();
+        let leaf = leaf_hash(through.version(), &world.leaf(through).script);
+        world.coin.txout.script_pubkey = p2mr(&leaf);
+        let tx = with_witness(&world.by_the_rules(through), |w| w[2].truncate(1));
+        let expected = "the tree has a single leaf, which anyone can spend: no script would run";
+        refuses(&tx, &world.prevouts(), expected, &format!("{through:?}"));
+    }
 }
 
 /// An output that is not `OP_2` and a push of 32 bytes, though those 32 bytes are the root and the
@@ -290,68 +546,154 @@ fn the_check_refuses_a_tree_of_one_leaf() {
 #[test]
 fn the_check_refuses_an_output_that_is_not_a_32_byte_v2_program() {
     let root = world().coin.lock.script_pubkey.as_bytes()[2..].to_vec();
-    for (name, start) in [("witness version 3", [0x53, 0x20]), ("a push of 31 bytes", [0x52, 0x1f])] {
-        let mut world = world();
-        world.coin.txout.script_pubkey = ScriptBuf::from_bytes([&start[..], &root].concat());
-        let tx = world.spend_by_hand(SHRINCS_KEY_TYPE);
-        assert_eq!(check_spend(&tx, &world.prevouts()), Err("not a P2MR output".into()), "{name}");
+    for through in LEAVES {
+        for (name, start) in [
+            ("witness version 1", [0x51, 0x20]),
+            ("witness version 3", [0x53, 0x20]),
+            ("a push of 31 bytes", [0x52, 0x1f]),
+        ] {
+            let mut world = world();
+            world.coin.txout.script_pubkey = ScriptBuf::from_bytes([&start[..], &root].concat());
+            let tx = world.by_the_rules(through);
+            refuses(&tx, &world.prevouts(), "not a P2MR output", &format!("{through:?}: {name}"));
+        }
     }
 }
 
-/// A tree of two leaves that commits to another script than a SHRINCS key's.
+/// A tree of two leaves that commits to another script than the one key and `OP_CHECKSIG`.
 #[test]
 fn the_check_refuses_another_script() {
-    for (name, leaf_script) in [
-        ("a BIP-340 key's flag", [&[49, 0x02][..], &[7; 48], &[OP_CHECKSIG.to_u8()]].concat()),
-        ("no OP_CHECKSIG", [&[49, SHRINCS_KEY_TYPE][..], &[7; 48], &[0x51]].concat()),
-        ("a key one byte short", [&[48, SHRINCS_KEY_TYPE][..], &[7; 47], &[OP_CHECKSIG.to_u8()]].concat()),
-        ("something after it", [&[49, SHRINCS_KEY_TYPE][..], &[7; 48], &[OP_CHECKSIG.to_u8(), 0x51]].concat()),
+    let checksig = OP_CHECKSIG.to_u8();
+    let p521_key = world().coin.lock.p521_key;
+    let shrincs_leaf = "the leaf is not <0x01 || key> OP_CHECKSIG";
+    let p521_leaf = "the leaf is not <P-521 key> OP_CHECKSIG";
+    let cases: Vec<(Through, &str, Vec<u8>, &str)> = vec![
+        (Shrincs, "a BIP-340 key's flag", [&[49, 0x02][..], &[7; 48], &[checksig]].concat(), shrincs_leaf),
+        (Shrincs, "no OP_CHECKSIG", [&[49, SHRINCS_KEY_TYPE][..], &[7; 48], &[0x51]].concat(), shrincs_leaf),
+        (Shrincs, "a key one byte short", [&[48, SHRINCS_KEY_TYPE][..], &[7; 47], &[checksig]].concat(), shrincs_leaf),
+        (
+            Shrincs,
+            "something after it",
+            [&[49, SHRINCS_KEY_TYPE][..], &[7; 48], &[checksig, 0x51]].concat(),
+            shrincs_leaf,
+        ),
         // The same length and the same bytes after the first, which now pushes OP_CHECKSIG too.
-        ("a push of 50 bytes", [&[50, SHRINCS_KEY_TYPE][..], &[7; 48], &[OP_CHECKSIG.to_u8()]].concat()),
-    ] {
+        (Shrincs, "a push of 50 bytes", [&[50, SHRINCS_KEY_TYPE][..], &[7; 48], &[checksig]].concat(), shrincs_leaf),
+        (Shrincs, "a P-521 key's script", [&[66][..], &p521_key, &[checksig]].concat(), shrincs_leaf),
+        (P521, "no OP_CHECKSIG", [&[66][..], &p521_key, &[0x51]].concat(), p521_leaf),
+        (P521, "a key one byte short", [&[65][..], &p521_key[1..], &[checksig]].concat(), p521_leaf),
+        (P521, "a key one byte long", [&[67, 0][..], &p521_key, &[checksig]].concat(), p521_leaf),
+        (P521, "something after it", [&[66][..], &p521_key, &[checksig, 0x51]].concat(), p521_leaf),
+        (P521, "a push of 67 bytes", [&[67][..], &p521_key, &[checksig]].concat(), p521_leaf),
+        (P521, "a SHRINCS key's script", [&[49, SHRINCS_KEY_TYPE][..], &[7; 48], &[checksig]].concat(), p521_leaf),
+    ];
+    for (through, name, script, expected) in cases {
         let mut world = world();
-        let tx = world.spend_by_hand(SHRINCS_KEY_TYPE);
-        let leaf_script = ScriptBuf::from_bytes(leaf_script);
-        let (script_pubkey, control_block) = tree_of_two(&leaf_script);
+        let tx = world.by_the_rules(through);
+        let script = ScriptBuf::from_bytes(script);
+        let (script_pubkey, control_block) = tree_of_two(through.version(), &script);
         let tx = with_witness(&tx, |w| {
-            w[1] = leaf_script.to_bytes();
+            w[1] = script.to_bytes();
             w[2] = control_block;
         });
         let prevouts = vec![TxOut { value: COIN, script_pubkey }];
-        assert_eq!(check_spend(&tx, &prevouts), Err("the leaf is not <0x01 || key> OP_CHECKSIG".into()), "{name}");
+        refuses(&tx, &prevouts, expected, &format!("{through:?}: {name}"));
     }
 }
 
-/// The two choices that are in the signature itself. Either one as `cargo run` has it, and the
-/// signature is not valid here.
+/// What is in the signed hash: the hash type and `key_version`. Either one the other leaf's way,
+/// and the signature is not valid.
 #[test]
-fn the_check_refuses_a_signature_made_cargo_runs_way() {
-    let not_valid = Err("the SHRINCS signature of input 0 is not valid for this transaction".to_string());
+fn the_check_refuses_a_signature_over_the_other_leafs_hash() {
+    for through in LEAVES {
+        let (hash_type, key_version) = through.rules();
+        let (other_hash_type, other_key_version) = through.other().rules();
 
-    // A `key_version` of zero in the hash, which is all rust-bitcoin writes.
-    let mut zero = world();
-    let tx = zero.spend_by_hand(0);
-    assert_eq!(check_spend(&tx, &zero.prevouts()), not_valid);
+        // For the SHRINCS leaf this is `cargo run`'s hash: all rust-bitcoin writes is a zero.
+        let mut one = world();
+        let tx = one.by_hand(through, hash_type, other_key_version);
+        refuses(&tx, &one.prevouts(), &through.not_valid(), &format!("{through:?}: key_version"));
 
-    // The `bitcoin-tx` context.
+        let mut world = world();
+        let tx = world.by_hand(through, other_hash_type, key_version);
+        let tx = with_witness(&tx, |w| {
+            // The hash type byte as the leaf wants it, so that only the hash differs.
+            w[0].pop();
+            if through == Shrincs {
+                w[0].push(hash_type as u8);
+            }
+        });
+        refuses(&tx, &world.prevouts(), &through.not_valid(), &format!("{through:?}: hash type"));
+    }
+}
+
+/// Their rules take a P-521 signature of 133 bytes too, one over another hash type with that byte
+/// after it. This check has one hash type for each leaf and says no.
+#[test]
+fn the_check_takes_one_hash_type_for_the_p521_leaf() {
+    let mut world = world();
+    let tx = world.by_hand(P521, TapSighashType::All, 0);
+    assert_eq!(witness(&tx)[0].len(), 133);
+    refuses(&tx, &world.prevouts(), "the P-521 signature is not 132 bytes", "SIGHASH_ALL");
+}
+
+/// The SHRINCS context is in the signature itself. Under `cargo run`'s, the signature is not valid here.
+#[test]
+fn the_check_refuses_a_shrincs_signature_under_cargo_runs_context() {
+    let not_valid = Err(Shrincs.not_valid());
+    assert!(CONTEXT.is_empty());
     let mut other_context = world_with(Signer::new([0x42; 32], Policy::Stateful));
-    let tx = other_context.spend_by_hand(SHRINCS_KEY_TYPE);
+    let tx = other_context.by_the_rules(Shrincs);
     assert_eq!(check_spend(&tx, &other_context.prevouts()), not_valid);
-    // `spend` checks what it made, so it does not hand that out.
-    assert_eq!(world_with(Signer::new([0x42; 32], Policy::Stateful)).spend().map(drop), not_valid.map(drop));
+    // `spend_shrincs` checks what it made, so it does not hand that out.
+    let mut other_context = world_with(Signer::new([0x42; 32], Policy::Stateful));
+    assert_eq!(other_context.spend(Shrincs).map(drop), not_valid.map(drop));
+    // A P-521 signature has no context: the same signer's everyday spend is fine.
+    assert!(other_context.spend(P521).is_ok());
 }
 
 /// The two sets of rules do not overlap: neither check takes the other's spend.
 #[test]
 fn cargo_runs_check_and_this_one_refuse_each_others_spend() {
-    let mut world = world();
-    let (tx, _) = world.spend().unwrap();
-    assert_eq!(wallet::check_spend(&tx, &world.prevouts()), Err("not a P2TR output".into()));
+    for through in LEAVES {
+        let mut world = world();
+        let (tx, _) = world.spend(through).unwrap();
+        assert_eq!(wallet::check_spend(&tx, &world.prevouts()), Err("not a P2TR output".into()));
 
-    // The same witness against the P2TR output `cargo run` makes for the key.
-    let p2tr = wallet::Lock::for_key(&world.coin.lock.key);
-    let prevouts = vec![TxOut { value: COIN, script_pubkey: p2tr.script_pubkey }];
-    assert_eq!(check_spend(&tx, &prevouts), Err("not a P2MR output".into()));
+        // The same witness against the P2TR output `cargo run` makes for the SHRINCS key.
+        let p2tr = wallet::Lock::for_key(&world.coin.lock.shrincs_key);
+        let prevouts = vec![TxOut { value: COIN, script_pubkey: p2tr.script_pubkey }];
+        refuses(&tx, &prevouts, "not a P2MR output", &format!("{through:?}"));
+    }
+}
+
+/// The signer's P-521 half: a key it made, any number of times, and no other.
+#[test]
+fn the_signer_signs_p521_with_the_keys_it_made() {
+    let mut signer = Signer::new([0x42; 32], Policy::Stateful);
+    let (first, second) = (signer.new_p521_key(), signer.new_p521_key());
+    assert_ne!(first, second);
+    assert_eq!(Signer::new([0x42; 32], Policy::StatelessOnly).new_p521_key(), first);
+    assert_ne!(Signer::new([0x43; 32], Policy::Stateful).new_p521_key(), first);
+
+    let hash = [9; 32];
+    let signature = signer.sign_p521(&first, hash).unwrap();
+    assert!(p521_schnorr::verify(&first, &hash, &signature));
+    assert!(!p521_schnorr::verify(&second, &hash, &signature));
+    assert_eq!(signer.sign_p521(&first, hash).unwrap(), signature);
+    assert_ne!(signer.sign_p521(&first, [8; 32]).unwrap(), signature);
+    assert_ne!(signer.sign_p521(&second, hash).unwrap(), signature);
+    assert_eq!(signer.sign_p521(&[7; 66], hash), Err(Refused::UnknownKey));
+
+    // A coin on a P-521 key the signer does not hold: BDK builds, and the signer says no.
+    let mut on_a_strangers_key = world();
+    on_a_strangers_key.coin.lock = Lock::for_keys(
+        &Signer::new([1; 32], Policy::Stateful).new_p521_key(),
+        &on_a_strangers_key.coin.lock.shrincs_key,
+    );
+    on_a_strangers_key.coin.txout.script_pubkey = on_a_strangers_key.coin.lock.script_pubkey.clone();
+    assert_eq!(on_a_strangers_key.spend(P521).map(drop), Err("signer refused: UnknownKey".into()));
+    assert!(on_a_strangers_key.spend(Shrincs).is_ok());
 }
 
 /// What `bdk_wallet 3.2.1` answers for a P2MR coin handed in as `cargo run` hands in its P2TR ones,
@@ -365,33 +707,52 @@ fn today_bdk_wants_the_previous_transaction_of_a_p2mr_coin() {
             witness_utxo: Some(TxOut { value: COIN, script_pubkey }),
             ..Default::default()
         };
-        let weight = world.coin.lock.satisfaction_weight(548);
+        let weight = world.coin.lock.p521_satisfaction_weight();
         let mut builder = world.host.build_tx();
         builder.add_foreign_utxo(world.coin.outpoint, input, weight).unwrap();
         builder.manually_selected_only().add_recipient(pay_to, PAY).fee_rate(rate());
         builder.finish().map(drop).map_err(|e| e.to_string())
     };
-    let key = world().coin.lock.key;
+    let lock = world().coin.lock;
     assert_eq!(
-        build(Lock::for_key(&key).script_pubkey),
+        build(lock.script_pubkey.clone()),
         Err(format!("Missing non_witness_utxo on foreign utxo {}", world().coin.outpoint))
     );
-    assert_eq!(build(wallet::Lock::for_key(&key).script_pubkey), Ok(()));
+    assert_eq!(build(wallet::Lock::for_key(&lock.shrincs_key).script_pubkey), Ok(()));
+}
+
+/// What the released crates answer for the P-521 key and its signature, asked the way `cargo run`
+/// asks for the SHRINCS ones in its steps 1 and 4: a descriptor with the key in a leaf, and the
+/// PSBT taproot fields.
+#[test]
+fn today_a_p521_key_stops_where_a_shrincs_key_does() {
+    let mut world = world();
+    let (tx, _) = world.spend(P521).unwrap();
+    let (key, signature) = (world.coin.lock.p521_key, witness(&tx)[0].clone());
+    let hex: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
+
+    let unspendable = "50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0";
+    let wallet = Wallet::create_single(format!("tr({unspendable},pk({hex}))")).network(Network::Signet);
+    let answer = wallet.create_wallet_no_persist().map(drop).unwrap_err().to_string();
+    assert!(answer.contains("Public keys must be 64/66/130 characters"), "{answer}");
+
+    let key = XOnlyPublicKey::from_slice(&key).unwrap_err().to_string();
+    assert_eq!(key, "malformed public key");
+    let signature = taproot::Signature::from_slice(&signature).unwrap_err().to_string();
+    assert_eq!(signature, "invalid taproot signature size: 132");
 }
 
 #[test]
 fn the_fee_rate_and_the_amount_are_checked_first() {
-    let mut world = world();
-    let pay_to = world.pay_to();
-    let left = world.signer.one_time_keys_left(&world.coin.lock.key);
-    let zero =
-        spend(&mut world.host, &mut world.signer, &world.coin, pay_to.clone(), PAY, &world.change, FeeRate::ZERO);
-    assert_eq!(zero.map(drop), Err("the fee rate is zero".into()));
-    let too_much = Amount::MAX_MONEY + Amount::from_sat(1);
-    let over = spend(&mut world.host, &mut world.signer, &world.coin, pay_to.clone(), too_much, &world.change, rate());
-    assert_eq!(over.map(drop), Err("the payment is worth more than 21 million bitcoin".into()));
-    // More than the coin holds: BDK refuses, and nothing was signed.
-    let short = spend(&mut world.host, &mut world.signer, &world.coin, pay_to, COIN, &world.change, rate());
-    assert!(short.is_err());
-    assert_eq!(world.signer.one_time_keys_left(&world.coin.lock.key), left);
+    for through in LEAVES {
+        let mut world = world();
+        let left = world.keys_left();
+        let zero = world.spend_at(through, PAY, FeeRate::ZERO);
+        assert_eq!(zero.map(drop), Err("the fee rate is zero".into()), "{through:?}");
+        let over = world.spend_at(through, Amount::MAX_MONEY + Amount::from_sat(1), rate());
+        assert_eq!(over.map(drop), Err("the payment is worth more than 21 million bitcoin".into()), "{through:?}");
+        // More than the coin holds: BDK refuses, and nothing was signed.
+        assert!(world.spend_at(through, COIN, rate()).is_err(), "{through:?}");
+        assert_eq!(world.keys_left(), left);
+    }
 }

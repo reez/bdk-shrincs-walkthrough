@@ -14,8 +14,8 @@
 //! [`with_bdk_tx`] builds the payment and its fee bump once more, with `bdk_tx` and no `Wallet`.
 //! `examples/bdk_tx.rs` runs it.
 //!
-//! [`shrincsnet`] makes the spend the way shrincsnet's node wants it. `examples/shrincsnet.rs`
-//! sends it there.
+//! [`shrincsnet`] makes a coin with a P-521 leaf and a SHRINCS leaf, and spends it through each the
+//! way shrincsnet's node wants it. `examples/shrincsnet.rs` sends the spends there.
 
 pub mod psbt;
 pub mod shrincsnet;

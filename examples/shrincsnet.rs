@@ -1,23 +1,30 @@
-//! `cargo run --example shrincsnet`: the walkthrough's SHRINCS spend, sent to shrincsnet for its
-//! node to check. The spend itself is made in `src/shrincsnet.rs`.
+//! `cargo run --example shrincsnet`: a coin with an everyday P-521 leaf and a SHRINCS leaf as its
+//! backup, spent through each on shrincsnet for its node to check. The spends themselves are made
+//! in `src/shrincsnet.rs`.
 //!
 //! [shrincsnet](https://shrincsnet.com) is a prototype signet. Its coins are test coins, nobody has
 //! reviewed its node, and its site says to expect the rules to change. This follows them as they
-//! are at commit `1a04e67` of `shrincsnet/bitcoin-dev` (branch `26-12-08-p2mr-shrincs-p521`), so
-//! one day it will stop working. Neither `cargo run` nor the tests need it.
+//! are at commit `d8b7845` of `shrincsnet/bitcoin-dev` (branch `26-12-08-p2mr-shrincs-p521`), so
+//! one day it will stop working. Neither `cargo run` nor the tests need it. Their signet starts over
+//! when its rules change, as it did on 2026-12-09, and every spend made before then is gone from it.
 //!
-//! One run, start to finish: make a key, ask the faucet to pay its address, wait for the coin,
-//! spend it. The spend goes out twice. First with one bit of its signature changed, which their
-//! node must refuse, then as it is.
+//! One run, start to finish: make the keys, ask the faucet to pay their address, wait for the
+//! coin, spend it through its P-521 leaf, then spend the change of that through its SHRINCS leaf.
+//! An output is spent once, so the two leaves are shown on two coins locked the same way. Each
+//! spend goes out twice. First with one bit of its signature changed, which their node must
+//! refuse, then as it is.
+//!
+//! Their node has a Tripwire that turns the P-521 leaf off for good, for everyone. Once it is
+//! tripped only the backup is left, so the run goes straight to it.
 //!
 //! DEMOWARE. Never for real funds.
 
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use bdk_shrincs_walkthrough::shrincsnet::{spend, Coin, Lock, CONTEXT};
+use bdk_shrincs_walkthrough::shrincsnet::{spend_p521, spend_shrincs, Coin, Lock, CONTEXT};
 use bdk_shrincs_walkthrough::signer::{Policy, Signer};
-use bdk_wallet::bitcoin::consensus::encode::serialize_hex;
+use bdk_wallet::bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
 use bdk_wallet::bitcoin::hashes::{sha256, Hash};
 use bdk_wallet::bitcoin::secp256k1::rand::{thread_rng, RngCore};
 use bdk_wallet::bitcoin::{Amount, FeeRate, Network, OutPoint, Transaction, TxOut, Witness};
@@ -31,9 +38,10 @@ const FAUCET: &str = "https://faucet.shrincsnet.com";
 const EXTERNAL: &str = "wpkh(tprv8ZgxMBicQKsPdy6LMhUtFHAgpocR8GC6QmwMSFpZs7h6Eziw3SpThFfczTDh5rW2krkqffa11UpX3XkeTTB2FvzZKWXqPY54Y6Rq4AQ5R8L/84'/1'/0'/0/*)";
 const INTERNAL: &str = "wpkh(tprv8ZgxMBicQKsPdy6LMhUtFHAgpocR8GC6QmwMSFpZs7h6Eziw3SpThFfczTDh5rW2krkqffa11UpX3XkeTTB2FvzZKWXqPY54Y6Rq4AQ5R8L/84'/1'/0'/1/*)";
 
-/// What the faucet is asked for, and what the spend pays on. The rest, less the fee, is change.
+/// What the faucet is asked for, and what each of the two spends pays on. The rest, less the fee,
+/// is change.
 const ASK: u64 = 100_000;
-const PAY: u64 = 60_000;
+const PAY: [u64; 2] = [60_000, 20_000];
 const WAIT: Duration = Duration::from_secs(600);
 
 fn line(label: &str, text: impl AsRef<str>) {
@@ -48,13 +56,21 @@ fn http(url: &str, post: Option<(&str, String)>) -> Result<(i32, String), String
     };
     let response = request.with_timeout(30).send().map_err(|e| format!("{url}: {e}"))?;
     let body = response.as_str().map_err(|e| format!("{url}: {e}"))?.trim().to_string();
-    Ok((response.status_code, body))
+    if response.status_code == 200 {
+        return Ok((200, body));
+    }
+    // A refusal is a line of text. A server that is down answers with a page: its start is enough.
+    let start: String = body.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
+    Ok((response.status_code, start))
 }
 
 /// The faucet asks for a little work first: a nonce that gives `sha256("<challenge>:<nonce>")` a
 /// number of leading zero bits.
 fn ask_faucet(address: &str) -> Result<String, String> {
-    let (_, body) = http(&format!("{FAUCET}/api/challenge"), None)?;
+    let (status, body) = http(&format!("{FAUCET}/api/challenge"), None)?;
+    if status != 200 {
+        return Err(format!("faucet answered {status}: {body}"));
+    }
     let asked: serde_json::Value = serde_json::from_str(&body).map_err(|e| format!("faucet: {e}: {body}"))?;
     let challenge = asked["challenge"].as_str().ok_or_else(|| format!("faucet gave no challenge: {body}"))?;
     let bits = asked["bits"].as_u64().ok_or_else(|| format!("faucet gave no bits: {body}"))?;
@@ -75,6 +91,15 @@ fn ask_faucet(address: &str) -> Result<String, String> {
         Some(txid) if status == 200 => Ok(txid.to_string()),
         _ => Err(format!("faucet answered {status}: {body}")),
     }
+}
+
+/// A transaction, once the explorer has it.
+fn transaction(txid: &str) -> Result<Option<Transaction>, String> {
+    let (status, body) = http(&format!("{EXPLORER}/api/tx/{txid}/hex"), None)?;
+    if status != 200 {
+        return Ok(None);
+    }
+    deserialize_hex(&body).map(Some).map_err(|e| format!("explorer: {e}: {body}"))
 }
 
 /// The first coin the explorer shows on `lock`'s address, confirmed or not.
@@ -99,70 +124,131 @@ fn broadcast(tx: &Transaction) -> Result<Result<String, String>, String> {
     Ok(if status == 200 { Ok(body) } else { Err(format!("{status}: {body}")) })
 }
 
-fn main() -> Result<(), String> {
-    println!("The walkthrough's SHRINCS spend, sent to shrincsnet for its node to check.");
-    println!("A prototype signet with test coins. DEMOWARE: never for real funds.\n");
+/// Whether their node's Tripwire is tripped, which ends every spend through a P-521 leaf.
+fn tripwire_tripped() -> Result<bool, String> {
+    let (status, body) = http(&format!("{EXPLORER}/api/v1/p2mr/tripwire"), None)?;
+    let answer: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+    answer["tripped"].as_bool().ok_or_else(|| format!("explorer answered {status} about the Tripwire: {body}"))
+}
 
-    println!("1. A KEY AND ITS ADDRESS");
-    // A new seed each run. The signer's count of used one-time keys lives only as long as the run does.
-    let mut seed = [0u8; 32];
-    thread_rng().fill_bytes(&mut seed);
-    let mut signer = Signer::new(seed, Policy::Stateful).with_context(CONTEXT);
-    let lock = Lock::for_key(&signer.new_key());
-    let change = Lock::for_key(&signer.new_key());
-    line("lock", "P2MR: OP_2 and the root of a tree with the key's SHRINCS leaf in it twice");
-    line("address", lock.address().to_string());
-
-    println!("\n2. THE FAUCET PAYS IT");
-    match ask_faucet(&lock.address().to_string()) {
-        Ok(txid) => line("faucet", format!("paid {ASK} sats in {txid}")),
-        Err(refused) => {
-            line("faucet", refused);
-            line("", format!("pay it by hand to go on: {FAUCET}/?address={}", lock.address()));
-        }
-    }
-    let started = Instant::now();
-    let coin = loop {
-        if let Some(coin) = find_coin(&lock)? {
-            break coin;
-        }
-        if started.elapsed() > WAIT {
-            return Err("no coin showed up on the address".into());
-        }
-        sleep(Duration::from_secs(3));
-    };
-    line("coin", format!("{} sats at {}", coin.txout.value.to_sat(), coin.outpoint));
-
-    println!("\n3. BDK BUILDS, THE SIGNER SIGNS");
-    let mut host = Wallet::create(EXTERNAL, INTERNAL)
-        .network(Network::Signet)
-        .create_wallet_no_persist()
-        .map_err(|e| e.to_string())?;
-    let pay_to = host.peek_address(KeychainKind::External, 0).script_pubkey();
-    let fee_rate = FeeRate::from_sat_per_vb(5).expect("valid fee rate");
-    let (tx, fee) = spend(&mut host, &mut signer, &coin, pay_to, Amount::from_sat(PAY), &change, fee_rate)?;
-    let sizes: Vec<usize> = tx.input[0].witness.iter().map(<[u8]>::len).collect();
-    line("witness", format!("{sizes:?} bytes: signature and its hash type, leaf script, control block"));
+/// Prints a finished spend, then hands it to their node twice: with one bit of its signature
+/// changed, which must be refused, and as it is.
+fn send(tx: &Transaction, fee: Amount, witness: &str) -> Result<(), String> {
+    let mut items: Vec<Vec<u8>> = tx.input[0].witness.iter().map(<[u8]>::to_vec).collect();
+    let sizes: Vec<usize> = items.iter().map(Vec::len).collect();
+    line("witness", format!("{sizes:?} bytes: {witness}"));
     line(
         "spend",
         format!("{} vB, fee {} sats ({:.2} sat/vB)", tx.vsize(), fee.to_sat(), fee.to_sat() as f64 / tx.vsize() as f64),
     );
     line("", "passes this demo's own reading of their rules");
 
-    println!("\n4. THEIR NODE CHECKS IT");
     let mut broken = tx.clone();
-    let mut items: Vec<Vec<u8>> = broken.input[0].witness.iter().map(<[u8]>::to_vec).collect();
     items[0][100] ^= 1;
     broken.input[0].witness = Witness::from_slice(&items);
     match broadcast(&broken)? {
-        Err(refusal) => line("one bit off", format!("refused -> {refusal}")),
+        Err(refusal) => line("one bit off", format!("their node refused it -> {refusal}")),
         Ok(txid) => return Err(format!("their node took a spend with a broken signature: {txid}")),
     }
-    let txid = broadcast(&tx)?.map_err(|refusal| format!("their node refused the spend -> {refusal}"))?;
-    line("as it is", format!("accepted: {txid}"));
+    let txid = broadcast(tx)?.map_err(|refusal| format!("their node refused the spend -> {refusal}"))?;
+    line("as it is", format!("their node accepted it: {txid}"));
     let (status, _) = http(&format!("{EXPLORER}/api/tx/{txid}"), None)?;
     line("explorer", format!("{EXPLORER}/tx/{txid}{}", if status == 200 { "" } else { " (not showing yet)" }));
+    Ok(())
+}
 
-    println!("\nshrincsnet's prototype node accepted the spend. No other node knows these rules.");
+fn main() -> Result<(), String> {
+    println!("A coin with a P-521 leaf and a SHRINCS leaf, spent through each on shrincsnet.");
+    println!("A prototype signet with test coins. DEMOWARE: never for real funds.\n");
+
+    println!("1. THE KEYS AND THEIR ADDRESS");
+    // A new seed each run. The signer's count of used one-time keys lives only as long as the run does.
+    let mut seed = [0u8; 32];
+    thread_rng().fill_bytes(&mut seed);
+    let mut signer = Signer::new(seed, Policy::Stateful).with_context(CONTEXT);
+    // Three locks, each on a P-521 key and a SHRINCS key of its own: the faucet's coin, the
+    // change of the first spend, the change of the second.
+    let mut new_lock = || Lock::for_keys(&signer.new_p521_key(), &signer.new_key());
+    let (lock, second_lock, last_lock) = (new_lock(), new_lock(), new_lock());
+    line("lock", "P2MR: OP_2 and the root of a tree of two leaves");
+    line("", "everyday: <P-521 key> OP_CHECKSIG   backup: <SHRINCS key> OP_CHECKSIG");
+    line("address", lock.address().to_string());
+
+    println!("\n2. THE FAUCET PAYS IT");
+    let paid = match ask_faucet(&lock.address().to_string()) {
+        Ok(txid) => {
+            line("faucet", format!("paid {ASK} sats in {txid}"));
+            Some(txid)
+        }
+        Err(refused) => {
+            line("faucet", refused);
+            line("", format!("pay it by hand to go on: {FAUCET}/?address={}", lock.address()));
+            None
+        }
+    };
+    // The coin is read from the faucet's own transaction. Only a coin paid by hand is looked up by
+    // address, which their explorer does not always answer.
+    let started = Instant::now();
+    let mut waiting_on = String::new();
+    let mut coin = loop {
+        let found = match &paid {
+            Some(txid) => match transaction(txid) {
+                Ok(Some(tx)) => {
+                    break Coin::paid_by(&tx, &lock).ok_or(format!("{txid} does not pay {}", lock.address()))?
+                }
+                other => other.map(|_| None),
+            },
+            None => find_coin(&lock),
+        };
+        let reason = match found {
+            Ok(Some(coin)) => break coin,
+            Ok(None) => "the explorer does not show the coin yet".to_string(),
+            Err(error) => error,
+        };
+        if started.elapsed() > WAIT {
+            return Err(reason);
+        }
+        // Said once for each reason, not once for each try.
+        if reason != waiting_on {
+            line("waiting", format!("{reason} (trying for up to {} minutes)", WAIT.as_secs() / 60));
+            waiting_on = reason;
+        }
+        sleep(Duration::from_secs(3));
+    };
+    line("coin", format!("{} sats at {}", coin.txout.value.to_sat(), coin.outpoint));
+
+    let mut host = Wallet::create(EXTERNAL, INTERNAL)
+        .network(Network::Signet)
+        .create_wallet_no_persist()
+        .map_err(|e| e.to_string())?;
+    let pay_to = host.peek_address(KeychainKind::External, 0).script_pubkey();
+    let fee_rate = FeeRate::from_sat_per_vb(5).expect("valid fee rate");
+    let [first, second] = PAY.map(Amount::from_sat);
+
+    println!("\n3. THE EVERYDAY SPEND: BDK BUILDS, THE P-521 KEY SIGNS, THEIR NODE CHECKS");
+    let tripped = tripwire_tripped()?;
+    if tripped {
+        line("tripwire", "tripped: their node refuses every spend through a P-521 leaf from here on");
+        line("", "the faucet's coin goes through its backup leaf below");
+    } else {
+        line("tripwire", "not tripped: their node still takes spends through a P-521 leaf");
+        line("size", "132 bytes, always: BDK is given the weight and the signer is not asked");
+        let (tx, fee) = spend_p521(&mut host, &signer, &coin, pay_to.clone(), first, &second_lock, fee_rate)?;
+        send(&tx, fee, "signature, leaf script, control block")?;
+        coin = Coin::paid_by(&tx, &second_lock).ok_or("the spend has no change")?;
+    }
+
+    println!("\n4. THE BACKUP SPEND: BDK BUILDS, THE SHRINCS KEY SIGNS, THEIR NODE CHECKS");
+    line("coin", format!("{} sats at {}, locked the same way", coin.txout.value.to_sat(), coin.outpoint));
+    let size = signer.next_signature_size(&coin.lock.shrincs_key).map_err(|refused| format!("{refused:?}"))?;
+    line("size", format!("{size} bytes, says the signer: BDK cannot know it without asking"));
+    let (tx, fee) = spend_shrincs(&mut host, &mut signer, &coin, pay_to, second, &last_lock, fee_rate)?;
+    send(&tx, fee, "signature and its hash type, leaf script, control block")?;
+
+    if tripped {
+        println!("\nshrincsnet's prototype node accepted the backup spend. The P-521 spend was not sent.");
+    } else {
+        println!("\nshrincsnet's prototype node accepted both spends. No other node knows these rules.");
+    }
     Ok(())
 }

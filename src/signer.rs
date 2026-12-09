@@ -8,7 +8,11 @@
 //! `review_and_sign` is the half of the device that reads Bitcoin. It checks the change and works
 //! out each hash, then calls [`Signer::would_sign`] and [`Signer::sign`]. Outside it, only the
 //! setup code and the tests call `sign` directly.
+//!
+//! For `crate::shrincsnet` the device also holds P-521 keys ([`Signer::new_p521_key`],
+//! [`Signer::sign_p521`]). They have no counter, and every signature of theirs is 132 bytes.
 
+use p521_schnorr::SecretKey as P521SecretKey;
 use shrincs::hash::sha256;
 use shrincs::{shrincs_keygen, shrincs_sign, signature_size, TreeStructure};
 
@@ -56,12 +60,14 @@ pub struct Signer {
     /// The SHRINCS context string every signature is made under.
     context: &'static [u8],
     keys: Vec<Key>,
+    /// P-521 secret keys and their public keys.
+    p521_keys: Vec<(P521SecretKey, [u8; 66])>,
 }
 
 impl Signer {
     pub fn new(seed: [u8; 32], policy: Policy) -> Self {
         let tree = TreeStructure::from_bytes(TREE).expect("valid tree");
-        Signer { seed, policy, tree, context: CONTEXT, keys: Vec::new() }
+        Signer { seed, policy, tree, context: CONTEXT, keys: Vec::new(), p521_keys: Vec::new() }
     }
 
     /// Signs under another context string than [`CONTEXT`]. No draft fixes one, and a network that
@@ -147,6 +153,24 @@ impl Signer {
             key.signed.clear();
         }
         self.policy = Policy::StatelessOnly;
+    }
+
+    /// Makes the next P-521 key and returns its 66-byte public key. How key number `n` follows
+    /// from the seed is made up here, as it is in [`Signer::new_key`].
+    pub fn new_p521_key(&mut self) -> [u8; 66] {
+        let n = (self.p521_keys.len() as u32).to_le_bytes();
+        // The byte 2 keeps this hash apart from the two a SHRINCS key is made from (0 and 1).
+        let secret = P521SecretKey::from_seed(&sha256(&[&self.seed, &n, &[2]]));
+        let public = secret.public_key();
+        self.p521_keys.push((secret, public));
+        public
+    }
+
+    /// Signs a 32-byte transaction hash with a P-521 key. Nothing is used up, and the same hash
+    /// gets the same signature back.
+    pub fn sign_p521(&self, public: &[u8; 66], hash: [u8; 32]) -> Result<[u8; 132], Refused> {
+        let (secret, _) = self.p521_keys.iter().find(|(_, key)| key == public).ok_or(Refused::UnknownKey)?;
+        Ok(secret.sign(&hash, &[0; 32]))
     }
 
     /// The one-time key the next signature would use, if any.

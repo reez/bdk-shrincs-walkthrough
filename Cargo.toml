@@ -13,6 +13,7 @@ bdk_wallet = "=3.2.1"
 # The release bdk_wallet 3.2.1 itself uses, behind its unstable `bdk-tx` feature.
 bdk_tx = "=0.2.0"
 shrincs = { path = "shrincs" }
+p521-schnorr = { path = "p521-schnorr" }
 
 [dev-dependencies]
 # For `examples/shrincsnet.rs` only, which talks to shrincsnet's faucet and explorer.
@@ -20,7 +21,7 @@ minreq = { version = "2.14", features = ["https"] }
 serde_json = "1"
 
 [workspace]
-members = ["shrincs"]
+members = ["shrincs", "p521-schnorr"]
 
 # Hash-based signatures are hundreds of thousands of SHA-256 calls each, so the hashing code is
 # optimized even in debug and test builds. So is every dependency, to keep the printed timings fair.

@@ -17,8 +17,9 @@ cargo test --workspace
 Needs Rust 1.85 or newer. The tests in [tests/flow.rs](tests/flow.rs) check the errors and signature
 sizes that `cargo run` prints.
 
-`cargo run --example shrincsnet` sends one spend to [shrincsnet](https://shrincsnet.com), a prototype
-signet, for its node to check.
+`cargo run --example shrincsnet` sends two spends to [shrincsnet](https://shrincsnet.com), a prototype
+signet, for its node to check. Two coins are locked the same way, to a P-521 leaf and a SHRINCS leaf, and
+one is spent through each.
 
 ## What works
 
@@ -53,6 +54,10 @@ here. A plain SLH-DSA key isn't tested. The `0xC2` draft has no flag for one, an
 ones would get past step 1 as a taproot key and make a Schnorr leaf the signer has no key for. What's
 specific to SHRINCS is that the size changes with the signer's counter (steps 3 and 6).
 
+In the [design](https://delvingbitcoin.org/t/design-for-a-bitcoin-cryptography-upgrade/3338) wallets must
+provide a SHRINCS path, and can spend through a P-521 leaf next to it. A P-521 key stops at steps 1 and 4
+with the same errors. Its signature is always 132 bytes, so BDK can set the fee without asking the signer.
+
 ## What needs to change where
 
 The work mostly has to happen in this order, since each one builds on the one before it.
@@ -65,6 +70,7 @@ The work mostly has to happen in this order, since each one builds on the one be
    - Key derivation has a [draft on HackMD](https://hackmd.io/OMxD8JjmSJ-8q6QueWbiDg), written for
      SLH-DSA keys.
    - PSBT fields for these keys and signatures have no draft that I know of.
+   - The P-521 leaf has no draft that I know of. [shrincsnet](https://shrincsnet.com) made its own rules.
 2. [`rust-bitcoin`](https://github.com/rust-bitcoin/rust-bitcoin) needs P2MR, and types for the new PSBT
    fields (step 4). With [`CHECKSIGMUX`](https://github.com/pqc-workgroup/CHECKSIGMUX) it also needs a
    signature hash that takes the key's flag byte.
@@ -74,7 +80,8 @@ The work mostly has to happen in this order, since each one builds on the one be
    runs it on unconfirmed payments that spend the wallet's own coins and drops the ones it can't verify.
    The demo's coins aren't the wallet's, so that check doesn't run here.
 4. [BDK](https://github.com/bitcoindevkit) needs a keychain that's a list of keys, for a fresh key per
-   address (step 2), and a signature size that comes from the signer (steps 3 and 6).
+   address (step 2), and a signature size that comes from the signer (steps 3 and 6). It also needs to take
+   a P2MR coin with just its previous output, as it does a P2TR one (today: `Missing non_witness_utxo`).
    [`bdk_tx`](https://github.com/bitcoindevkit/bdk-tx) `0.2.0` already picks among coins it doesn't own,
    given their weights, and builds a replacement from just the old payment's weight and fee.
    `cargo run --example bdk_tx` shows both.
@@ -97,14 +104,17 @@ before it uses up a one-time key.
   verifier and assume the [BIP-341](https://github.com/bitcoin/bips/blob/master/bip-0341.mediawiki)
   signature hash is unchanged. The demo follows the `0xC2` draft as it was at `ab78e53e`. Its successor,
   [`CHECKSIGMUX`](https://github.com/pqc-workgroup/CHECKSIGMUX), puts the key's flag byte into that hash
-  and leaves the flags to other BIPs. `cargo run --example shrincsnet` makes one by shrincsnet's rules,
-  and its prototype node checks that one.
+  and leaves the flags to other BIPs. `cargo run --example shrincsnet` makes its spends by shrincsnet's
+  rules, and its prototype node checks those.
 - The signer isn't a real device, it's code in the same program, and the PSBT fields it uses to talk to
   the wallet ([src/psbt.rs](src/psbt.rs)) and the way it makes keys are made up.
 - SHRINCS itself is a Rust port written for this demo ([shrincs/](shrincs)), pinned to
   [spec commit `bb0ed460`](https://github.com/SHRINCS/shrincs-bip/tree/bb0ed460). It passes the reference
   vectors and verifies the sample proofs from Foundation's
   [shrincs-signer](https://github.com/Foundation-Devices/shrincs-signer) (commit `774ab615`).
+- The P-521 signatures are Schnorr, shrincsnet's own choice. That code is written for this demo too
+  ([p521-schnorr/](p521-schnorr)), on the [`p521`](https://github.com/RustCrypto/elliptic-curves/tree/master/p521)
+  crate's curve math, and passes the test vectors of shrincsnet's node (commit `d8b7845`).
 - A few smaller limits are noted in the code, like one coin per key in a payment, a watch list that
   doesn't track spends or confirmations, and only the default sighash type.
 
@@ -112,4 +122,6 @@ before it uses up a one-time key.
 
 [Apache 2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option. The SHRINCS specification and
 reference code that `shrincs/` is ported from are CC0-1.0 or MIT. The two sample proofs in
-`shrincs/tests/vectors/foundation/` are Foundation's, under the MIT license kept beside them.
+`shrincs/tests/vectors/foundation/` are Foundation's, under the MIT license kept beside them. The P-521
+test vectors in `p521-schnorr/tests/vectors/shrincsnet/` are from shrincsnet's node, under the MIT license
+kept beside them.
