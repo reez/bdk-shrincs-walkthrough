@@ -2,18 +2,18 @@
 //!
 //! Upstream commits only SHA-256 fingerprints of its vector files
 //! (`test_vectors/keygen.csv.fp`, `test_vectors/signatures_valid.csv.fp`). The CSV files in
-//! `tests/vectors/reference/` were regenerated with upstream's own `gen_test_vectors.py` at the
-//! pinned commit. The first test below proves the files under
-//! test are byte-identical to what upstream fingerprinted.
+//! `tests/vectors/reference/` were regenerated with upstream's own `gen_test_vectors.py`, apart
+//! from the last two signature rows, which this port wrote. The first test below proves the files
+//! under test are byte-identical to what upstream fingerprinted.
 
 mod common;
 
 use common::{arr, hex, unhex, vectors_dir};
 use shrincs::{shrincs_keygen, shrincs_pubkey_from_seckey, shrincs_sign, shrincs_verify};
 
-/// Fingerprints committed in shrincs-bip at ab78e53e09736576adc53a76a0e6aa0efbc8b6b7.
+/// Fingerprints committed in shrincs-bip at bb0ed46019c936b6e8cecf79eb11321330a3daac.
 const KEYGEN_CSV_SHA256: &str = "bb95274a3fdcca72c7743fe0f4336827e62bab92f8a048320edacfc0548f672a";
-const SIGNATURES_VALID_CSV_SHA256: &str = "25e48a0ead2232b13102fb3f91c4fc75ca3400160dc05c94cb48ffbdffa548c4";
+const SIGNATURES_VALID_CSV_SHA256: &str = "d63891b6bbc7076b8e7b2b7e8c8e6a8ed346d45f1b2f77c2d37f49a9e21c364a";
 
 fn read(name: &str) -> Vec<u8> {
     let path = vectors_dir().join("reference").join(name);
@@ -53,7 +53,7 @@ fn upstream_keygen_vectors() {
 #[test]
 fn upstream_signature_vectors() {
     let rows = rows(&read("signatures_valid.csv"), "seckey,pubkey,message,ctx,opt_rand,state_ctr,signature");
-    assert_eq!(rows.len(), 4, "upstream ships 4 signature vectors at the pinned commit");
+    assert_eq!(rows.len(), 6, "upstream ships 6 signature vectors at the pinned commit");
     let (mut stateful, mut stateless) = (0, 0);
     for (i, row) in rows.iter().enumerate() {
         let seckey: [u8; 82] = arr(&unhex(&row[0]));
@@ -78,6 +78,6 @@ fn upstream_signature_vectors() {
             stateful += 1;
         }
     }
-    assert_eq!((stateful, stateless), (3, 1));
+    assert_eq!((stateful, stateless), (5, 1));
     println!("upstream signature vectors passed: {stateful} stateful, {stateless} stateless");
 }

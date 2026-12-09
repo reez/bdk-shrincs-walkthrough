@@ -5,8 +5,8 @@
 //!
 //! It is a direct, clarity-first Rust port of the draft SHRINCS hash-based signature scheme, taken
 //! function by function from the Python reference implementation (`impl/shrincs.py`) of the
-//! `SHRINCS/shrincs-bip` repository at commit `ab78e53e09736576adc53a76a0e6aa0efbc8b6b7`
-//! (2026-11-30). The specification is a draft and is expected to change; this port tracks that one
+//! `SHRINCS/shrincs-bip` repository at commit `bb0ed46019c936b6e8cecf79eb11321330a3daac`
+//! (2026-12-08). The specification is a draft and is expected to change; this port tracks that one
 //! commit only.
 //!
 //! ## What SHRINCS is, in one paragraph

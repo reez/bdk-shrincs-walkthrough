@@ -98,7 +98,7 @@ before it uses up a one-time key.
 - The signer isn't a real device, it's code in the same program, and the PSBT fields it uses to talk to
   the wallet ([src/psbt.rs](src/psbt.rs)) and the way it makes keys are made up.
 - SHRINCS itself is a Rust port written for this demo ([shrincs/](shrincs)), pinned to
-  [spec commit `ab78e53e`](https://github.com/SHRINCS/shrincs-bip/tree/ab78e53e). It passes the reference
+  [spec commit `bb0ed460`](https://github.com/SHRINCS/shrincs-bip/tree/bb0ed460). It passes the reference
   vectors and verifies the sample proofs from Foundation's
   [shrincs-signer](https://github.com/Foundation-Devices/shrincs-signer) (commit `774ab615`).
 - A few smaller limits are noted in the code, like one coin per key in a payment, a watch list that
