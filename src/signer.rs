@@ -10,8 +10,10 @@
 //! setup code and the tests call `sign` directly.
 //!
 //! For `crate::shrincsnet` the device also holds P-521 keys ([`Signer::new_p521_key`],
-//! [`Signer::sign_p521`]). They have no counter, and every signature of theirs is 132 bytes.
+//! [`Signer::sign_p521`]) and secp256k1 keys for hybrid spends. Neither scheme uses a counter
+//! when signing.
 
+use bdk_wallet::bitcoin::secp256k1::{Keypair, Message, Secp256k1, XOnlyPublicKey};
 use p521_schnorr::SecretKey as P521SecretKey;
 use shrincs::hash::sha256;
 use shrincs::{shrincs_keygen, shrincs_sign, signature_size, TreeStructure};
@@ -62,12 +64,14 @@ pub struct Signer {
     keys: Vec<Key>,
     /// P-521 secret keys and their public keys.
     p521_keys: Vec<(P521SecretKey, [u8; 66])>,
+    /// The secp256k1 keypairs used alongside P-521 keys in hybrid leaves.
+    secp_keys: Vec<Keypair>,
 }
 
 impl Signer {
     pub fn new(seed: [u8; 32], policy: Policy) -> Self {
         let tree = TreeStructure::from_bytes(TREE).expect("valid tree");
-        Signer { seed, policy, tree, context: CONTEXT, keys: Vec::new(), p521_keys: Vec::new() }
+        Signer { seed, policy, tree, context: CONTEXT, keys: Vec::new(), p521_keys: Vec::new(), secp_keys: Vec::new() }
     }
 
     /// Signs under another context string than [`CONTEXT`]. No draft fixes one, and a network that
@@ -169,8 +173,42 @@ impl Signer {
     /// Signs a 32-byte transaction hash with a P-521 key. Nothing is used up, and the same hash
     /// gets the same signature back.
     pub fn sign_p521(&self, public: &[u8; 66], hash: [u8; 32]) -> Result<[u8; 132], Refused> {
+        self.sign_p521_message(public, &hash)
+    }
+
+    fn sign_p521_message(&self, public: &[u8; 66], message: &[u8]) -> Result<[u8; 132], Refused> {
         let (secret, _) = self.p521_keys.iter().find(|(_, key)| key == public).ok_or(Refused::UnknownKey)?;
-        Ok(secret.sign(&hash, &[0; 32]))
+        Ok(secret.sign(message, &[0; 32]))
+    }
+
+    /// Makes the next x-only secp256k1 key for a shrincsnet hybrid leaf.
+    pub fn new_secp256k1_key(&mut self) -> XOnlyPublicKey {
+        let n = (self.secp_keys.len() as u32).to_le_bytes();
+        // Domain 3 is separate from the SHRINCS and P-521 keys made from this seed.
+        let mut bytes = sha256(&[&self.seed, &n, &[3]]);
+        let secp = Secp256k1::new();
+        loop {
+            if let Ok(pair) = Keypair::from_seckey_slice(&secp, &bytes) {
+                let public = pair.x_only_public_key().0;
+                self.secp_keys.push(pair);
+                return public;
+            }
+            bytes = sha256(&[&bytes]);
+        }
+    }
+
+    /// BIP 340 signs the hash first. P-521 then binds that signature to the same hash.
+    pub(crate) fn sign_p521_hybrid(
+        &self,
+        p521_key: &[u8; 66],
+        secp_key: XOnlyPublicKey,
+        hash: [u8; 32],
+    ) -> Result<Vec<u8>, Refused> {
+        let pair = self.secp_keys.iter().find(|p| p.x_only_public_key().0 == secp_key).ok_or(Refused::UnknownKey)?;
+        let first = Secp256k1::new().sign_schnorr_no_aux_rand(&Message::from_digest(hash), pair);
+        let message = [hash.as_slice(), first.as_ref()].concat();
+        let second = self.sign_p521_message(p521_key, &message)?;
+        Ok([first.as_ref().as_slice(), &second].concat())
     }
 
     /// The one-time key the next signature would use, if any.

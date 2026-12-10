@@ -13,6 +13,8 @@
 //! An output is spent once, so the two leaves are shown on two coins locked the same way. Each
 //! spend goes out twice. First with one bit of its signature changed, which their node must
 //! refuse, then as it is.
+//! Pass `-- --hybrid` to require a secp256k1 signature alongside P-521 on the everyday leaf.
+//! The example then submits a broken copy of each component before the valid spend.
 //!
 //! Their node has a Tripwire that turns the P-521 leaf off for good, for everyone. Once it is
 //! tripped only the backup is left, so the run goes straight to it.
@@ -118,10 +120,28 @@ fn find_coin(lock: &Lock) -> Result<Option<Coin>, String> {
     Ok(Some(Coin { outpoint: OutPoint { txid, vout }, txout, lock: lock.clone() }))
 }
 
+/// The explorer gives the script error when their node refuses a spend, or just Core's RPC_VERIFY_REJECTED code.
+fn node_refused(status: i32, body: &str) -> bool {
+    if status != 400 {
+        return false;
+    }
+    let response: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    let rpc_error = response["error"].as_str().and_then(|s| s.strip_prefix("sendrawtransaction RPC error: "));
+    let rpc_error = rpc_error.and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+    rpc_error.is_some_and(|e| e["code"].as_i64() == Some(-26)) || body.contains("script-verify-flag-failed")
+}
+
 /// Hands a transaction to their node, through the explorer. `Ok` is its txid, `Err` the node's refusal.
 fn broadcast(tx: &Transaction) -> Result<Result<String, String>, String> {
     let (status, body) = http(&format!("{EXPLORER}/api/tx"), Some(("text/plain", serialize_hex(tx))))?;
-    Ok(if status == 200 { Ok(body) } else { Err(format!("{status}: {body}")) })
+    if node_refused(status, &body) {
+        return Ok(Err(body));
+    }
+    if status == 200 && body == tx.compute_txid().to_string() {
+        Ok(Ok(body))
+    } else {
+        Err(format!("unexpected broadcast response {status}: {body}"))
+    }
 }
 
 /// Whether their node's Tripwire is tripped, which ends every spend through a P-521 leaf.
@@ -131,10 +151,9 @@ fn tripwire_tripped() -> Result<bool, String> {
     answer["tripped"].as_bool().ok_or_else(|| format!("explorer answered {status} about the Tripwire: {body}"))
 }
 
-/// Prints a finished spend, then hands it to their node twice: with one bit of its signature
-/// changed, which must be refused, and as it is.
-fn send(tx: &Transaction, fee: Amount, witness: &str) -> Result<(), String> {
-    let mut items: Vec<Vec<u8>> = tx.input[0].witness.iter().map(<[u8]>::to_vec).collect();
+/// Flips one bit in each selected signature separately, then submits the original.
+fn send(tx: &Transaction, fee: Amount, witness: &str, corruptions: &[(usize, &str)]) -> Result<(), String> {
+    let items = tx.input[0].witness.to_vec();
     let sizes: Vec<usize> = items.iter().map(Vec::len).collect();
     line("witness", format!("{sizes:?} bytes: {witness}"));
     line(
@@ -143,12 +162,15 @@ fn send(tx: &Transaction, fee: Amount, witness: &str) -> Result<(), String> {
     );
     line("", "passes this demo's own reading of their rules");
 
-    let mut broken = tx.clone();
-    items[0][100] ^= 1;
-    broken.input[0].witness = Witness::from_slice(&items);
-    match broadcast(&broken)? {
-        Err(refusal) => line("one bit off", format!("their node refused it -> {refusal}")),
-        Ok(txid) => return Err(format!("their node took a spend with a broken signature: {txid}")),
+    for &(offset, scheme) in corruptions {
+        let mut broken = tx.clone();
+        let mut broken_items = items.clone();
+        broken_items[0][offset] ^= 1;
+        broken.input[0].witness = Witness::from_slice(&broken_items);
+        match broadcast(&broken)? {
+            Err(refusal) => line("one bit off", format!("{scheme}: their node refused it -> {refusal}")),
+            Ok(txid) => return Err(format!("their node took a spend with a broken signature: {txid}")),
+        }
     }
     let txid = broadcast(tx)?.map_err(|refusal| format!("their node refused the spend -> {refusal}"))?;
     line("as it is", format!("their node accepted it: {txid}"));
@@ -158,7 +180,14 @@ fn send(tx: &Transaction, fee: Amount, witness: &str) -> Result<(), String> {
 }
 
 fn main() -> Result<(), String> {
-    println!("A coin with a P-521 leaf and a SHRINCS leaf, spent through each on shrincsnet.");
+    let mut args = std::env::args().skip(1);
+    let hybrid = match (args.next().as_deref(), args.next()) {
+        (None, None) => false,
+        (Some("--hybrid"), None) => true,
+        _ => return Err("usage: cargo run --example shrincsnet [-- --hybrid]".into()),
+    };
+    let everyday = if hybrid { "P-521 + secp256k1" } else { "P-521" };
+    println!("A coin with a {everyday} leaf and a SHRINCS leaf, spent through each on shrincsnet.");
     println!("A prototype signet with test coins. DEMOWARE: never for real funds.\n");
 
     println!("1. THE KEYS AND THEIR ADDRESS");
@@ -168,10 +197,18 @@ fn main() -> Result<(), String> {
     let mut signer = Signer::new(seed, Policy::Stateful).with_context(CONTEXT);
     // Three locks, each on a P-521 key and a SHRINCS key of its own: the faucet's coin, the
     // change of the first spend, the change of the second.
-    let mut new_lock = || Lock::for_keys(&signer.new_p521_key(), &signer.new_key());
+    let mut new_lock = || {
+        let p521 = signer.new_p521_key();
+        let shrincs = signer.new_key();
+        if hybrid {
+            Lock::for_hybrid_keys(&p521, signer.new_secp256k1_key(), &shrincs)
+        } else {
+            Lock::for_keys(&p521, &shrincs)
+        }
+    };
     let (lock, second_lock, last_lock) = (new_lock(), new_lock(), new_lock());
     line("lock", "P2MR: OP_2 and the root of a tree of two leaves");
-    line("", "everyday: <P-521 key> OP_CHECKSIG   backup: <SHRINCS key> OP_CHECKSIG");
+    line("", format!("everyday: <{everyday} key> OP_CHECKSIG   backup: <SHRINCS key> OP_CHECKSIG"));
     line("address", lock.address().to_string());
 
     println!("\n2. THE FAUCET PAYS IT");
@@ -225,16 +262,20 @@ fn main() -> Result<(), String> {
     let fee_rate = FeeRate::from_sat_per_vb(5).expect("valid fee rate");
     let [first, second] = PAY.map(Amount::from_sat);
 
-    println!("\n3. THE EVERYDAY SPEND: BDK BUILDS, THE P-521 KEY SIGNS, THEIR NODE CHECKS");
+    let signing_key = if hybrid { "THE HYBRID KEY" } else { "THE P-521 KEY" };
+    println!("\n3. THE EVERYDAY SPEND: BDK BUILDS, {signing_key} SIGNS, THEIR NODE CHECKS");
     let tripped = tripwire_tripped()?;
     if tripped {
         line("tripwire", "tripped: their node refuses every spend through a P-521 leaf from here on");
         line("", "the faucet's coin goes through its backup leaf below");
     } else {
         line("tripwire", "not tripped: their node still takes spends through a P-521 leaf");
-        line("size", "132 bytes, always: BDK is given the weight and the signer is not asked");
+        let size = if hybrid { 196 } else { 132 };
+        line("size", format!("{size} bytes, always: BDK is given the weight and the signer is not asked"));
         let (tx, fee) = spend_p521(&mut host, &signer, &coin, pay_to.clone(), first, &second_lock, fee_rate)?;
-        send(&tx, fee, "signature, leaf script, control block")?;
+        let corruptions: &[(usize, &str)] =
+            if hybrid { &[(0, "secp256k1"), (100, "P-521")] } else { &[(100, "P-521")] };
+        send(&tx, fee, "signature, leaf script, control block", corruptions)?;
         coin = Coin::paid_by(&tx, &second_lock).ok_or("the spend has no change")?;
     }
 
@@ -243,7 +284,7 @@ fn main() -> Result<(), String> {
     let size = signer.next_signature_size(&coin.lock.shrincs_key).map_err(|refused| format!("{refused:?}"))?;
     line("size", format!("{size} bytes, says the signer: BDK cannot know it without asking"));
     let (tx, fee) = spend_shrincs(&mut host, &mut signer, &coin, pay_to, second, &last_lock, fee_rate)?;
-    send(&tx, fee, "signature and its hash type, leaf script, control block")?;
+    send(&tx, fee, "signature and its hash type, leaf script, control block", &[(100, "SHRINCS")])?;
 
     if tripped {
         println!("\nshrincsnet's prototype node accepted the backup spend. The P-521 spend was not sent.");
@@ -251,4 +292,21 @@ fn main() -> Result<(), String> {
         println!("\nshrincsnet's prototype node accepted both spends. No other node knows these rules.");
     }
     Ok(())
+}
+
+/// Only a script error or Core's precise refusal code in a 400 counts as their node refusing the spend.
+#[test]
+fn the_explorer_reports_their_nodes_refusal() {
+    let refused = r#"{"error":"sendrawtransaction RPC error: {\"code\":-26}"}"#;
+    for (status, body, expected) in [
+        (400, refused, true),
+        (502, refused, false),
+        (400, r#"{"error":"{\"code\":-26}"}"#, false),
+        (400, r#"{"error":"sendrawtransaction RPC error: {\"code\":-25}"}"#, false),
+        (400, r#"{"error":"sendrawtransaction RPC error: {\"code\":-260}"}"#, false),
+        (400, "<html>Bad request</html>", false),
+        (400, "mandatory-script-verify-flag-failed (Invalid P-521 Schnorr signature)", true),
+    ] {
+        assert_eq!(node_refused(status, body), expected, "{status}: {body}");
+    }
 }

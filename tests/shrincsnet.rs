@@ -13,6 +13,7 @@ use bdk_shrincs_walkthrough::wallet;
 use bdk_wallet::bitcoin::hashes::{sha256, Hash};
 use bdk_wallet::bitcoin::opcodes::all::OP_CHECKSIG;
 use bdk_wallet::bitcoin::script::Builder;
+use bdk_wallet::bitcoin::secp256k1::{schnorr, Message, Secp256k1};
 use bdk_wallet::bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
 use bdk_wallet::bitcoin::taproot::{self, LeafVersion, TapLeafHash};
 use bdk_wallet::bitcoin::{
@@ -585,6 +586,7 @@ fn the_check_refuses_another_script() {
         (P521, "a key one byte long", [&[67, 0][..], &p521_key, &[checksig]].concat(), p521_leaf),
         (P521, "something after it", [&[66][..], &p521_key, &[checksig, 0x51]].concat(), p521_leaf),
         (P521, "a push of 67 bytes", [&[67][..], &p521_key, &[checksig]].concat(), p521_leaf),
+        (P521, "a 66-byte key behind OP_PUSHDATA1", [&[0x4c, 66][..], &p521_key, &[checksig]].concat(), p521_leaf),
         (P521, "a SHRINCS key's script", [&[49, SHRINCS_KEY_TYPE][..], &[7; 48], &[checksig]].concat(), p521_leaf),
     ];
     for (through, name, script, expected) in cases {
@@ -694,6 +696,46 @@ fn the_signer_signs_p521_with_the_keys_it_made() {
     on_a_strangers_key.coin.txout.script_pubkey = on_a_strangers_key.coin.lock.script_pubkey.clone();
     assert_eq!(on_a_strangers_key.spend(P521).map(drop), Err("signer refused: UnknownKey".into()));
     assert!(on_a_strangers_key.spend(Shrincs).is_ok());
+}
+
+/// BDK budgets for both signatures, and P-521 signs the hash and the secp256k1 signature together.
+#[test]
+fn the_hybrid_leaf_needs_both_signatures_in_sequence() {
+    let mut world = world();
+    let secp_key = world.signer.new_secp256k1_key();
+    let lock = Lock::for_hybrid_keys(&world.coin.lock.p521_key, secp_key, &world.coin.lock.shrincs_key);
+    world.coin.txout.script_pubkey = lock.script_pubkey.clone();
+    world.coin.lock = lock.clone();
+
+    let (tx, fee) = world.spend(P521).unwrap();
+    let items = witness(&tx);
+    let [signature, script, control] = items.as_slice() else { panic!("expected a script-path witness") };
+    assert_eq!(script, &[&[0x4c, 98][..], &lock.p521_key, &secp_key.serialize(), &[0xac]].concat());
+    assert_eq!(control[0], 0xc5);
+    assert_eq!(signature.len(), 196);
+    assert_eq!(lock.p521_satisfaction_weight().to_wu(), tx.input[0].witness.size() as u64 - 1);
+    pays_the_rate(&tx, fee);
+
+    let prevouts = world.prevouts();
+    let leaf = TapLeafHash::from_byte_array(leaf_hash(0xc4, &lock.p521_leaf.script));
+    let hash = hash_to_sign(&tx, 0, &prevouts, leaf, TapSighashType::Default, 0x06).unwrap();
+    let (first, second) = signature.split_at(64);
+    Secp256k1::verification_only()
+        .verify_schnorr(&schnorr::Signature::from_slice(first).unwrap(), &Message::from_digest(hash), &secp_key)
+        .unwrap();
+    assert!(p521_schnorr::verify(&lock.p521_key, &[hash.as_slice(), first].concat(), second));
+    assert!(!p521_schnorr::verify(&lock.p521_key, &hash, second));
+
+    for (offset, scheme) in [(0, "secp256k1"), (64, "P-521")] {
+        let broken = with_witness(&tx, |w| w[0][offset] ^= 1);
+        assert_eq!(
+            check_spend(&broken, &prevouts),
+            Err(format!("the {scheme} signature of input 0 is not valid for this transaction"))
+        );
+    }
+    let missing_second = with_witness(&tx, |w| w[0].truncate(64));
+    assert_eq!(check_spend(&missing_second, &prevouts), Err("the hybrid signature is not 196 bytes".into()));
+    assert!(world.spend(Shrincs).is_ok());
 }
 
 /// What `bdk_wallet 3.2.1` answers for a P2MR coin handed in as `cargo run` hands in its P2TR ones,

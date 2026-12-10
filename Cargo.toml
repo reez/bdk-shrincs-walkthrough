@@ -20,6 +20,10 @@ p521-schnorr = { path = "p521-schnorr" }
 minreq = { version = "2.14", features = ["https"] }
 serde_json = "1"
 
+[[example]]
+name = "shrincsnet"
+test = true
+
 [workspace]
 members = ["shrincs", "p521-schnorr"]
 

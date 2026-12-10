@@ -17,8 +17,9 @@
 //! | Hash type | default, no byte | `SIGHASH_ALL`, a byte after the signature |
 //! | `key_version` in the hash | zero | the key's flag, `0x01` |
 //!
-//! Their rules also have hybrid keys, which sign with SHRINCS and P-521 together, or with secp256k1
-//! as well. Nothing here uses one.
+//! With [`Lock::for_hybrid_keys`], the everyday leaf pushes a 98-byte key (P-521 then x-only
+//! secp256k1). Its `key_version` is `0x06`. BIP 340 signs the transaction hash first, then
+//! P-521 signs the hash followed by the BIP 340 signature. The witness carries both in that order.
 //!
 //! The P-521 leaf has no BIP draft. Its signature is shrincsnet's own choice, Schnorr over P-521,
 //! and the `p521-schnorr` crate beside this one makes and checks it.
@@ -31,7 +32,7 @@
 //! `rust-bitcoin 0.32` builds the output and its address as they are. Two things are done by hand.
 //! Its `ControlBlock` always holds an internal key, so the control block is bytes here, and the
 //! PSBT taproot fields cannot carry it. And its signature hash always writes a `key_version` of
-//! zero, which is right for the P-521 leaf and wrong for the SHRINCS one ([`hash_to_sign`]).
+//! zero, which only the plain P-521 leaf uses ([`hash_to_sign`]).
 //!
 //! Nothing here talks to a network. `examples/shrincsnet.rs` does.
 //!
@@ -39,7 +40,8 @@
 
 use bdk_wallet::bitcoin::hashes::{Hash, HashEngine};
 use bdk_wallet::bitcoin::opcodes::all::{OP_CHECKSIG, OP_PUSHNUM_2};
-use bdk_wallet::bitcoin::script::Builder;
+use bdk_wallet::bitcoin::script::{Builder, Instruction, PushBytesBuf};
+use bdk_wallet::bitcoin::secp256k1::{schnorr, Message, Secp256k1, XOnlyPublicKey};
 use bdk_wallet::bitcoin::sighash::{Prevouts, SighashCache, TapSighash, TapSighashType};
 use bdk_wallet::bitcoin::taproot::{LeafVersion, TapLeafHash, TapNodeHash};
 use bdk_wallet::bitcoin::{
@@ -63,6 +65,10 @@ pub const P521_SIGNATURE_BYTES: usize = p521_schnorr::SIGNATURE_BYTES;
 const SHRINCS_LEAF: u8 = 0xC2;
 /// The leaf version P-521 keys sign under.
 const P521_LEAF: u8 = 0xC4;
+/// The `key_version` that a P-521 + secp256k1 key commits to in its signature hash.
+const HYBRID_KEY_VERSION: u8 = 0x06;
+/// The size of the secp256k1 signature at the start of the hybrid signature.
+const BIP340_SIGNATURE_BYTES: usize = 64;
 /// A signature in a `0xC2` leaf ends in its hash type, which is never the default (zero).
 const SHRINCS_HASH_TYPE: TapSighashType = TapSighashType::All;
 
@@ -96,6 +102,7 @@ impl Leaf {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Lock {
     pub p521_key: [u8; 66],
+    pub secp256k1_key: Option<XOnlyPublicKey>,
     pub shrincs_key: [u8; 48],
     pub script_pubkey: ScriptBuf,
     pub p521_leaf: Leaf,
@@ -106,7 +113,20 @@ impl Lock {
     /// A tree of two leaves: `<P-521 key> OP_CHECKSIG` for everyday spends, and the SHRINCS leaf
     /// `cargo run` uses as the backup. Their node lets anyone spend a tree of one leaf.
     pub fn for_keys(p521_key: &[u8; 66], shrincs_key: &[u8; 48]) -> Lock {
-        let p521_script = Builder::new().push_slice(p521_key).push_opcode(OP_CHECKSIG).into_script();
+        Self::new(p521_key, None, shrincs_key)
+    }
+
+    /// A P-521 + secp256k1 everyday leaf with a SHRINCS backup.
+    pub fn for_hybrid_keys(p521_key: &[u8; 66], secp_key: XOnlyPublicKey, shrincs_key: &[u8; 48]) -> Lock {
+        Self::new(p521_key, Some(secp_key), shrincs_key)
+    }
+
+    fn new(p521_key: &[u8; 66], secp256k1_key: Option<XOnlyPublicKey>, shrincs_key: &[u8; 48]) -> Lock {
+        let mut key = PushBytesBuf::from(p521_key);
+        if let Some(secp_key) = secp256k1_key {
+            key.extend_from_slice(&secp_key.serialize()).expect("98 bytes fit in a push");
+        }
+        let p521_script = Builder::new().push_slice(key).push_opcode(OP_CHECKSIG).into_script();
         let shrincs_script = wallet::Lock::for_key(shrincs_key).leaf_script;
         let p521 = leaf_hash(&p521_script, P521_LEAF);
         let shrincs = leaf_hash(&shrincs_script, SHRINCS_LEAF);
@@ -115,6 +135,7 @@ impl Lock {
         let program = WitnessProgram::new(WitnessVersion::V2, root.as_byte_array()).expect("32 bytes");
         Lock {
             p521_key: *p521_key,
+            secp256k1_key,
             shrincs_key: *shrincs_key,
             script_pubkey: ScriptBuf::new_witness_program(&program),
             p521_leaf: Leaf::new(P521_LEAF, p521_script, shrincs),
@@ -128,9 +149,10 @@ impl Lock {
     }
 
     /// The weight BDK must budget for spending this coin through its P-521 leaf. There is nothing
-    /// to ask the signer: the signature is always 132 bytes.
+    /// to ask the signer: the signature is always 132 bytes, or 196 for the hybrid.
     pub fn p521_satisfaction_weight(&self) -> Weight {
-        witness_weight(P521_SIGNATURE_BYTES, &self.p521_leaf)
+        let secp_bytes = if self.secp256k1_key.is_some() { BIP340_SIGNATURE_BYTES } else { 0 };
+        witness_weight(P521_SIGNATURE_BYTES + secp_bytes, &self.p521_leaf)
     }
 
     /// The weight BDK must budget for spending this coin through its SHRINCS leaf with a signature
@@ -257,10 +279,13 @@ pub fn spend_p521(
     let mut tx = build_payment(host, coin, weight, pay_to, amount, change, fee_rate)?.unsigned_tx;
     let prevouts = [coin.txout.clone()];
     let leaf = &coin.lock.p521_leaf;
-    let hash = hash_to_sign(&tx, 0, &prevouts, leaf.hash(), TapSighashType::Default, 0)?;
-    let signature = signer.sign_p521(&coin.lock.p521_key, hash).map_err(refused)?;
-    tx.input[0].witness =
-        Witness::from_slice(&[signature.to_vec(), leaf.script.to_bytes(), leaf.control_block.to_vec()]);
+    let key_version = if coin.lock.secp256k1_key.is_some() { HYBRID_KEY_VERSION } else { 0 };
+    let hash = hash_to_sign(&tx, 0, &prevouts, leaf.hash(), TapSighashType::Default, key_version)?;
+    let signature = match coin.lock.secp256k1_key {
+        Some(key) => signer.sign_p521_hybrid(&coin.lock.p521_key, key, hash).map_err(refused)?,
+        None => signer.sign_p521(&coin.lock.p521_key, hash).map_err(refused)?.to_vec(),
+    };
+    tx.input[0].witness = Witness::from_slice(&[signature, leaf.script.to_bytes(), leaf.control_block.to_vec()]);
     let fee = check_spend(&tx, &prevouts)?;
     Ok((tx, fee))
 }
@@ -300,8 +325,8 @@ pub fn spend_shrincs(
 /// every input: the output is P2MR, the tree has two leaves or more, and the output commits to the
 /// leaf. Then, by the leaf's version:
 ///
-/// * `0xC4`: the leaf is `<66-byte key> OP_CHECKSIG`, and the signature is 132 bytes and a valid
-///   P-521 Schnorr signature of the hash with the default hash type and a `key_version` of zero.
+/// * `0xC4`: one P-521 key or a P-521 + secp256k1 hybrid key followed by `OP_CHECKSIG`.
+///   Each component must verify under the default hash type.
 /// * `0xC2`: the leaf is `<0x01 || key> OP_CHECKSIG`, and the signature ends in `SIGHASH_ALL` and
 ///   is a valid SHRINCS signature of the hash with the key's flag in it.
 ///
@@ -344,16 +369,7 @@ pub fn check_spend(tx: &Transaction, prevouts: &[TxOut]) -> Result<Amount, Strin
             return Err("the output does not commit to this leaf".into());
         }
         if version == P521_LEAF {
-            if leaf_script.len() != 68 || leaf_script[0] != 66 || leaf_script[67] != OP_CHECKSIG.to_u8() {
-                return Err("the leaf is not <P-521 key> OP_CHECKSIG".into());
-            }
-            if signature.len() != P521_SIGNATURE_BYTES {
-                return Err("the P-521 signature is not 132 bytes".into());
-            }
-            let hash = hash_to_sign(tx, index, prevouts, leaf_hash, TapSighashType::Default, 0)?;
-            if !p521_schnorr::verify(&leaf_script[1..67], &hash, signature) {
-                return Err(format!("the P-521 signature of input {index} is not valid for this transaction"));
-            }
+            check_p521_leaf(tx, index, prevouts, leaf_hash, leaf_script, signature)?;
         } else {
             if leaf_script.len() != 51
                 || leaf_script[0] != 49
@@ -375,4 +391,51 @@ pub fn check_spend(tx: &Transaction, prevouts: &[TxOut]) -> Result<Amount, Strin
         }
     }
     Ok(fee)
+}
+
+/// Checks the plain or hybrid key pushed by the everyday leaf.
+fn check_p521_leaf(
+    tx: &Transaction,
+    index: usize,
+    prevouts: &[TxOut],
+    leaf_hash: TapLeafHash,
+    leaf_script: &[u8],
+    signature: &[u8],
+) -> Result<(), String> {
+    let mut ops = Script::from_bytes(leaf_script).instructions_minimal();
+    let (Some(Ok(Instruction::PushBytes(key))), Some(Ok(Instruction::Op(OP_CHECKSIG))), None) =
+        (ops.next(), ops.next(), ops.next())
+    else {
+        return Err("the leaf is not <P-521 key> OP_CHECKSIG".into());
+    };
+    let key_version = match key.len() {
+        66 => 0,
+        98 => HYBRID_KEY_VERSION,
+        _ => return Err("the leaf is not <P-521 key> OP_CHECKSIG".into()),
+    };
+    let hash = hash_to_sign(tx, index, prevouts, leaf_hash, TapSighashType::Default, key_version)?;
+    let (p521_key, secp_key) = key.as_bytes().split_at(66);
+    let mut message = hash.to_vec();
+    let p521_signature = if key_version == HYBRID_KEY_VERSION {
+        if signature.len() != BIP340_SIGNATURE_BYTES + P521_SIGNATURE_BYTES {
+            return Err("the hybrid signature is not 196 bytes".into());
+        }
+        let (first, second) = signature.split_at(BIP340_SIGNATURE_BYTES);
+        let public = XOnlyPublicKey::from_slice(secp_key).map_err(|e| e.to_string())?;
+        let first_sig = schnorr::Signature::from_slice(first).map_err(|e| e.to_string())?;
+        Secp256k1::verification_only()
+            .verify_schnorr(&first_sig, &Message::from_digest(hash), &public)
+            .map_err(|_| format!("the secp256k1 signature of input {index} is not valid for this transaction"))?;
+        message.extend_from_slice(first);
+        second
+    } else {
+        if signature.len() != P521_SIGNATURE_BYTES {
+            return Err("the P-521 signature is not 132 bytes".into());
+        }
+        signature
+    };
+    if !p521_schnorr::verify(p521_key, &message, p521_signature) {
+        return Err(format!("the P-521 signature of input {index} is not valid for this transaction"));
+    }
+    Ok(())
 }

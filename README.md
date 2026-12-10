@@ -21,6 +21,9 @@ sizes that `cargo run` prints.
 signet, for its node to check. Two coins are locked the same way, to a P-521 leaf and a SHRINCS leaf, and
 one is spent through each.
 
+`cargo run --example shrincsnet -- --hybrid` uses a P-521 + secp256k1 everyday leaf.
+Their node refuses the spend if either signature is broken.
+
 ## What works
 
 - [`rust-bitcoin`](https://github.com/rust-bitcoin/rust-bitcoin) builds the `0xC2` leaf script, the control
@@ -125,5 +128,5 @@ before it uses up a one-time key.
 [Apache 2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option. The SHRINCS specification and
 reference code that `shrincs/` is ported from are CC0-1.0 or MIT. The two sample proofs in
 `shrincs/tests/vectors/foundation/` are Foundation's, under the MIT license kept beside them. The P-521
-test vectors in `p521-schnorr/tests/vectors/shrincsnet/` are from shrincsnet's node, under the MIT license
-kept beside them.
+vectors in `p521-schnorr/tests/vectors/shrincsnet/` and the hybrid vectors in `tests/vectors/shrincsnet/`
+are from shrincsnet's node, under the MIT license kept beside each set.
