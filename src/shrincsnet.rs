@@ -34,6 +34,10 @@
 //! PSBT taproot fields cannot carry it. And its signature hash always writes a `key_version` of
 //! zero, which only the plain P-521 leaf uses ([`hash_to_sign`]).
 //!
+//! A spend is two halves. A wallet builds it with BDK ([`build_payment`]), and a signer signs the
+//! PSBT from its bytes ([`sign_p521`], [`sign_shrincs`]). The PSBT is BDK's as it is, with no field
+//! added, so a wallet in another program can be the first half.
+//!
 //! Nothing here talks to a network. `examples/shrincsnet.rs` does.
 //!
 //! [`doc/p2mr-pqc.md`]: https://github.com/shrincsnet/bitcoin-dev/blob/d8b7845/doc/p2mr-pqc.md
@@ -258,14 +262,130 @@ fn refused(refused: crate::signer::Refused) -> String {
     format!("signer refused: {refused:?}")
 }
 
-/// One coin spent through its P-521 leaf, start to finish: let BDK build, sign, put the witness
-/// together and check it ([`check_spend`]). Returns the transaction and its fee.
+/// The output an input spends, as the PSBT gives it: the previous output, the previous transaction
+/// it is in, or both. A previous transaction must be the one the input names, and a previous output
+/// that comes with it must be the one in it.
+fn previous_output(spent: OutPoint, input: &psbt::Input) -> Result<TxOut, String> {
+    let in_transaction = match &input.non_witness_utxo {
+        Some(tx) if tx.compute_txid() != spent.txid => {
+            return Err("the previous transaction is not the one the input spends".into());
+        }
+        Some(tx) => {
+            let output = tx.output.get(spent.vout as usize).cloned();
+            Some(output.ok_or(format!("the previous transaction has no output {}", spent.vout))?)
+        }
+        None => None,
+    };
+    match (in_transaction, input.witness_utxo.clone()) {
+        (Some(output), Some(given)) if output != given => {
+            Err("the previous output is not the one in the previous transaction".into())
+        }
+        (Some(output), _) | (None, Some(output)) => Ok(output),
+        (None, None) => Err("the input has no previous output".into()),
+    }
+}
+
+/// Signer: reads a PSBT that spends one coin of `lock`, and returns its transaction and the output
+/// it spends. Nothing is signed here, so a PSBT that is refused costs no one-time key.
+///
+/// The PSBT is what BDK's `TxBuilder` wrote for a foreign coin: the transaction, and the coin's
+/// previous output or its whole previous transaction ([`previous_output`]). With the previous
+/// transaction the signer knows the coin's amount. With the previous output alone it is told, and
+/// cannot tell a wrong one. The hash covers the amount and the script, so a signature for a wrong
+/// one is a signature no node takes.
+///
+/// Refused: a lock that is not the one its keys make (its fields are public, and the signer signs
+/// for a leaf only if it would have built it), bytes after the PSBT, more than one input, an input
+/// that is signed already, one without its previous output or locked to other keys, one that asks
+/// for another hash type than the leaf's, and a transaction that fails what a node checks before
+/// it runs a script ([`check_transaction`]).
+fn read_request(psbt: &[u8], lock: &Lock, hash_type: TapSighashType) -> Result<(Transaction, [TxOut; 1]), String> {
+    if *lock != Lock::new(&lock.p521_key, lock.secp256k1_key, &lock.shrincs_key) {
+        return Err("the lock is not the one its keys make".into());
+    }
+    // `Psbt::deserialize` reads one PSBT and leaves whatever follows it unread.
+    let mut rest = psbt;
+    let psbt = Psbt::deserialize_from_reader(&mut rest).map_err(|e| e.to_string())?;
+    if !rest.is_empty() {
+        return Err("bytes follow the PSBT".into());
+    }
+    let ([txin], [input]) = (&psbt.unsigned_tx.input[..], &psbt.inputs[..]) else {
+        return Err("the PSBT must spend one coin".into());
+    };
+    if input.final_script_witness.is_some() || input.final_script_sig.is_some() {
+        return Err("the input is signed already".into());
+    }
+    let prevout = previous_output(txin.previous_output, input)?;
+    if prevout.script_pubkey != lock.script_pubkey {
+        return Err("the input is not locked to these keys".into());
+    }
+    if let Some(asked) = input.sighash_type.filter(|asked| *asked != hash_type.into()) {
+        return Err(format!("the input asks for sighash type {asked}, not {hash_type}"));
+    }
+    let prevouts = [prevout];
+    check_transaction(&psbt.unsigned_tx, &prevouts)?;
+    Ok((psbt.unsigned_tx, prevouts))
+}
+
+/// Puts the witness together (signature, leaf script, control block) and checks the spend
+/// ([`check_spend`]). Returns the transaction and its fee.
+fn finish(
+    mut tx: Transaction,
+    prevouts: &[TxOut],
+    signature: Vec<u8>,
+    leaf: &Leaf,
+) -> Result<(Transaction, Amount), String> {
+    tx.input[0].witness = Witness::from_slice(&[signature, leaf.script.to_bytes(), leaf.control_block.to_vec()]);
+    let fee = check_spend(&tx, prevouts)?;
+    Ok((tx, fee))
+}
+
+/// Signer: signs a PSBT that spends one coin of `lock` through its P-521 leaf. `psbt` is the PSBT's
+/// bytes, as [`build_payment`] or any other BDK wallet wrote it. Returns the finished transaction
+/// and its fee.
+///
+/// Limit: the signer reads the PSBT but shows nobody what it pays. The review of `cargo run`'s
+/// step 4, where the signer works out the payment and its own change, is left out here.
+pub fn sign_p521(signer: &Signer, psbt: &[u8], lock: &Lock) -> Result<(Transaction, Amount), String> {
+    let (tx, prevouts) = read_request(psbt, lock, TapSighashType::Default)?;
+    let leaf = &lock.p521_leaf;
+    let key_version = if lock.secp256k1_key.is_some() { HYBRID_KEY_VERSION } else { 0 };
+    let hash = hash_to_sign(&tx, 0, &prevouts, leaf.hash(), TapSighashType::Default, key_version)?;
+    let signature = match lock.secp256k1_key {
+        Some(key) => signer.sign_p521_hybrid(&lock.p521_key, key, hash).map_err(refused)?,
+        None => signer.sign_p521(&lock.p521_key, hash).map_err(refused)?.to_vec(),
+    };
+    finish(tx, &prevouts, signature, leaf)
+}
+
+/// Signer: signs a PSBT that spends one coin of `lock` through its SHRINCS leaf, as [`sign_p521`]
+/// does through the other. `signature_bytes` is the size the wallet set the fee for
+/// ([`Signer::next_signature_size`]). If the signature would be another size by now, the signer
+/// refuses and uses nothing up.
+///
+/// `signer` must sign under [`CONTEXT`]. One that does not is found out by the check, after it has
+/// used up a one-time key.
+///
+/// Limit: as in [`sign_p521`], nobody is shown what the PSBT pays.
+pub fn sign_shrincs(
+    signer: &mut Signer,
+    psbt: &[u8],
+    lock: &Lock,
+    signature_bytes: usize,
+) -> Result<(Transaction, Amount), String> {
+    let (tx, prevouts) = read_request(psbt, lock, SHRINCS_HASH_TYPE)?;
+    let leaf = &lock.shrincs_leaf;
+    let hash = hash_to_sign(&tx, 0, &prevouts, leaf.hash(), SHRINCS_HASH_TYPE, SHRINCS_KEY_TYPE)?;
+    let mut signature = signer.sign(&lock.shrincs_key, hash, signature_bytes).map_err(refused)?;
+    signature.push(SHRINCS_HASH_TYPE as u8);
+    finish(tx, &prevouts, signature, leaf)
+}
+
+/// One coin spent through its P-521 leaf, start to finish: let BDK build ([`build_payment`]), then
+/// hand the PSBT's bytes to the signer ([`sign_p521`]). Returns the transaction and its fee.
 ///
 /// BDK is given the weight before the signer is asked anything. That is the one thing a wallet
 /// cannot do for the SHRINCS leaf.
-///
-/// Limit: the signer is handed the hash and signs it unseen. What `cargo run` shows in its step 4,
-/// the PSBT that travels and the signer's own review of it, is left out here.
 pub fn spend_p521(
     host: &mut Wallet,
     signer: &Signer,
@@ -276,28 +396,13 @@ pub fn spend_p521(
     fee_rate: FeeRate,
 ) -> Result<(Transaction, Amount), String> {
     let weight = coin.lock.p521_satisfaction_weight();
-    let mut tx = build_payment(host, coin, weight, pay_to, amount, change, fee_rate)?.unsigned_tx;
-    let prevouts = [coin.txout.clone()];
-    let leaf = &coin.lock.p521_leaf;
-    let key_version = if coin.lock.secp256k1_key.is_some() { HYBRID_KEY_VERSION } else { 0 };
-    let hash = hash_to_sign(&tx, 0, &prevouts, leaf.hash(), TapSighashType::Default, key_version)?;
-    let signature = match coin.lock.secp256k1_key {
-        Some(key) => signer.sign_p521_hybrid(&coin.lock.p521_key, key, hash).map_err(refused)?,
-        None => signer.sign_p521(&coin.lock.p521_key, hash).map_err(refused)?.to_vec(),
-    };
-    tx.input[0].witness = Witness::from_slice(&[signature, leaf.script.to_bytes(), leaf.control_block.to_vec()]);
-    let fee = check_spend(&tx, &prevouts)?;
-    Ok((tx, fee))
+    let psbt = build_payment(host, coin, weight, pay_to, amount, change, fee_rate)?;
+    sign_p521(signer, &psbt.serialize(), &coin.lock)
 }
 
 /// One coin spent through its SHRINCS leaf, start to finish: ask the signer for the size, let BDK
-/// build, sign, put the witness together and check it ([`check_spend`]). Returns the transaction
-/// and its fee.
-///
-/// `signer` must sign under [`CONTEXT`]. One that does not is found out by the check, after it has
-/// used up a one-time key.
-///
-/// Limit: as in [`spend_p521`], the signer signs the hash unseen.
+/// build ([`build_payment`]), then hand the PSBT's bytes to the signer ([`sign_shrincs`]). Returns
+/// the transaction and its fee.
 pub fn spend_shrincs(
     host: &mut Wallet,
     signer: &mut Signer,
@@ -309,15 +414,8 @@ pub fn spend_shrincs(
 ) -> Result<(Transaction, Amount), String> {
     let size = signer.next_signature_size(&coin.lock.shrincs_key).map_err(refused)?;
     let weight = coin.lock.shrincs_satisfaction_weight(size);
-    let mut tx = build_payment(host, coin, weight, pay_to, amount, change, fee_rate)?.unsigned_tx;
-    let prevouts = [coin.txout.clone()];
-    let leaf = &coin.lock.shrincs_leaf;
-    let hash = hash_to_sign(&tx, 0, &prevouts, leaf.hash(), SHRINCS_HASH_TYPE, SHRINCS_KEY_TYPE)?;
-    let mut signature = signer.sign(&coin.lock.shrincs_key, hash, size).map_err(refused)?;
-    signature.push(SHRINCS_HASH_TYPE as u8);
-    tx.input[0].witness = Witness::from_slice(&[signature, leaf.script.to_bytes(), leaf.control_block.to_vec()]);
-    let fee = check_spend(&tx, &prevouts)?;
-    Ok((tx, fee))
+    let psbt = build_payment(host, coin, weight, pay_to, amount, change, fee_rate)?;
+    sign_shrincs(signer, &psbt.serialize(), &coin.lock, size)
 }
 
 /// Checks a finished spend against shrincsnet's rules, as far as its `doc/p2mr-pqc.md` gives them

@@ -1,12 +1,13 @@
 //! `src/shrincsnet.rs` with no network: the lock, the hash, a spend through each of the two leaves,
-//! and every way the check refuses one. Whether shrincsnet's node agrees is what
-//! `cargo run --example shrincsnet` shows.
+//! every way the check refuses one, and the signer's half on a PSBT's bytes. Whether shrincsnet's
+//! node agrees is what `cargo run --example shrincsnet` shows.
 //!
-//! A rule that holds for both leaves is tested on both ([`LEAVES`]).
+//! A rule that holds for both leaves is tested on both ([`LEAVES`]), and a rule of the signer's on
+//! the hybrid key as well ([`SIGNED_WITH`]).
 
 use bdk_shrincs_walkthrough::shrincsnet::{
-    build_payment, check_spend, hash_to_sign, spend_p521, spend_shrincs, Coin, Leaf, Lock, CONTEXT,
-    P521_SIGNATURE_BYTES, SHRINCS_KEY_TYPE,
+    build_payment, check_spend, hash_to_sign, sign_p521, sign_shrincs, spend_p521, spend_shrincs, Coin, Leaf, Lock,
+    CONTEXT, P521_SIGNATURE_BYTES, SHRINCS_KEY_TYPE,
 };
 use bdk_shrincs_walkthrough::signer::{Policy, Refused, Signer};
 use bdk_shrincs_walkthrough::wallet;
@@ -16,11 +17,12 @@ use bdk_wallet::bitcoin::script::Builder;
 use bdk_wallet::bitcoin::secp256k1::{schnorr, Message, Secp256k1};
 use bdk_wallet::bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
 use bdk_wallet::bitcoin::taproot::{self, LeafVersion, TapLeafHash};
+use bdk_wallet::bitcoin::transaction::Version;
 use bdk_wallet::bitcoin::{
-    Amount, FeeRate, Network, OutPoint, ScriptBuf, Transaction, TxOut, Txid, Weight, Witness, WitnessProgram,
-    WitnessVersion, XOnlyPublicKey,
+    absolute, psbt, Amount, FeeRate, Network, OutPoint, Psbt, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid,
+    Weight, Witness, WitnessProgram, WitnessVersion, XOnlyPublicKey,
 };
-use bdk_wallet::{KeychainKind, Wallet};
+use bdk_wallet::{KeychainKind, TxOrdering, Wallet};
 
 const EXTERNAL: &str = "wpkh(tprv8ZgxMBicQKsPdy6LMhUtFHAgpocR8GC6QmwMSFpZs7h6Eziw3SpThFfczTDh5rW2krkqffa11UpX3XkeTTB2FvzZKWXqPY54Y6Rq4AQ5R8L/84'/1'/0'/0/*)";
 const INTERNAL: &str = "wpkh(tprv8ZgxMBicQKsPdy6LMhUtFHAgpocR8GC6QmwMSFpZs7h6Eziw3SpThFfczTDh5rW2krkqffa11UpX3XkeTTB2FvzZKWXqPY54Y6Rq4AQ5R8L/84'/1'/0'/1/*)";
@@ -40,6 +42,9 @@ enum Through {
 use Through::{Shrincs, P521};
 
 const LEAVES: [Through; 2] = [P521, Shrincs];
+
+/// What signs a PSBT: the leaf, and whether the everyday leaf holds the hybrid key.
+const SIGNED_WITH: [(Through, bool); 3] = [(P521, false), (P521, true), (Shrincs, false)];
 
 impl Through {
     fn version(self) -> u8 {
@@ -123,6 +128,18 @@ fn world() -> World {
     world_with(Signer::new([0x42; 32], Policy::Stateful).with_context(CONTEXT))
 }
 
+/// [`world`], with a P-521 + secp256k1 key in the coin's everyday leaf if `hybrid`.
+fn world_of(hybrid: bool) -> World {
+    let mut world = world();
+    if hybrid {
+        let secp_key = world.signer.new_secp256k1_key();
+        let lock = Lock::for_hybrid_keys(&world.coin.lock.p521_key, secp_key, &world.coin.lock.shrincs_key);
+        world.coin.txout.script_pubkey = lock.script_pubkey.clone();
+        world.coin.lock = lock;
+    }
+    world
+}
+
 impl World {
     fn pay_to(&self) -> ScriptBuf {
         self.host.peek_address(KeychainKind::External, 0).script_pubkey()
@@ -156,6 +173,76 @@ impl World {
 
     fn prevouts(&self) -> Vec<TxOut> {
         vec![self.coin.txout.clone()]
+    }
+
+    /// The wallet's half: BDK's PSBT for a spend through `through`, and the signature size the fee
+    /// was set for (only the SHRINCS leaf has one to ask for).
+    fn request(&mut self, through: Through) -> (Psbt, usize) {
+        let lock = self.coin.lock.clone();
+        let (size, weight) = match through {
+            P521 => (0, lock.p521_satisfaction_weight()),
+            Shrincs => {
+                let size = self.signer.next_signature_size(&lock.shrincs_key).unwrap();
+                (size, lock.shrincs_satisfaction_weight(size))
+            }
+        };
+        let pay_to = self.pay_to();
+        (build_payment(&mut self.host, &self.coin, weight, pay_to, PAY, &self.change, rate()).unwrap(), size)
+    }
+
+    /// Puts the coin in a transaction that pays it, as its second output, and returns that
+    /// transaction.
+    fn fund(&mut self) -> Transaction {
+        let other = TxOut { value: COIN, script_pubkey: self.change.script_pubkey.clone() };
+        let funding = Transaction {
+            version: Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![TxIn { previous_output: self.coin.outpoint, ..Default::default() }],
+            output: vec![other, self.coin.txout.clone()],
+        };
+        self.coin = Coin::paid_by(&funding, &self.coin.lock).unwrap();
+        assert_eq!(self.coin.outpoint.vout, 1);
+        funding
+    }
+
+    /// [`World::request`], with BDK handed the coin's whole previous transaction and not its
+    /// previous output. That is what `bdk_wallet` asks for when `only_witness_utxo` is not set.
+    fn request_from(&mut self, through: Through, funding: &Transaction) -> (Psbt, usize) {
+        let lock = self.coin.lock.clone();
+        let (size, weight) = match through {
+            P521 => (0, lock.p521_satisfaction_weight()),
+            Shrincs => {
+                let size = self.signer.next_signature_size(&lock.shrincs_key).unwrap();
+                (size, lock.shrincs_satisfaction_weight(size))
+            }
+        };
+        let pay_to = self.pay_to();
+        let input = psbt::Input { non_witness_utxo: Some(funding.clone()), ..Default::default() };
+        let mut builder = self.host.build_tx();
+        builder
+            .add_foreign_utxo_with_sequence(self.coin.outpoint, input, weight, Sequence::ENABLE_RBF_NO_LOCKTIME)
+            .unwrap();
+        builder
+            .manually_selected_only()
+            .ordering(TxOrdering::Untouched)
+            .add_recipient(pay_to, PAY)
+            .drain_to(self.change.script_pubkey.clone())
+            .fee_rate(rate());
+        (builder.finish().unwrap(), size)
+    }
+
+    /// The signer's half: its answer to a PSBT's bytes.
+    fn sign(
+        &mut self,
+        through: Through,
+        psbt: &[u8],
+        lock: &Lock,
+        size: usize,
+    ) -> Result<(Transaction, Amount), String> {
+        match through {
+            P521 => sign_p521(&self.signer, psbt, lock),
+            Shrincs => sign_shrincs(&mut self.signer, psbt, lock, size),
+        }
     }
 
     fn keys_left(&self) -> u128 {
@@ -701,11 +788,9 @@ fn the_signer_signs_p521_with_the_keys_it_made() {
 /// BDK budgets for both signatures, and P-521 signs the hash and the secp256k1 signature together.
 #[test]
 fn the_hybrid_leaf_needs_both_signatures_in_sequence() {
-    let mut world = world();
-    let secp_key = world.signer.new_secp256k1_key();
-    let lock = Lock::for_hybrid_keys(&world.coin.lock.p521_key, secp_key, &world.coin.lock.shrincs_key);
-    world.coin.txout.script_pubkey = lock.script_pubkey.clone();
-    world.coin.lock = lock.clone();
+    let mut world = world_of(true);
+    let lock = world.coin.lock.clone();
+    let secp_key = lock.secp256k1_key.unwrap();
 
     let (tx, fee) = world.spend(P521).unwrap();
     let items = witness(&tx);
@@ -736,6 +821,265 @@ fn the_hybrid_leaf_needs_both_signatures_in_sequence() {
     let missing_second = with_witness(&tx, |w| w[0].truncate(64));
     assert_eq!(check_spend(&missing_second, &prevouts), Err("the hybrid signature is not 196 bytes".into()));
     assert!(world.spend(Shrincs).is_ok());
+}
+
+/// The spend is two halves, and the PSBT that goes from one to the other has no custom field: the
+/// signer's answer to BDK's bytes is the transaction the whole spend gives. For the SHRINCS leaf the
+/// wallet also names the signature size it set the fee for.
+#[test]
+fn the_signer_signs_a_psbt_from_its_bytes() {
+    for (through, hybrid) in SIGNED_WITH {
+        let whole = world_of(hybrid).spend(through).unwrap();
+
+        let mut world = world_of(hybrid);
+        let (psbt, size) = world.request(through);
+        // All BDK wrote about the coin is its previous output. No leaf, no key, no made-up field.
+        let input = &psbt.inputs[0];
+        assert_eq!(input.witness_utxo, Some(world.coin.txout.clone()));
+        assert!(input.non_witness_utxo.is_none() && input.tap_scripts.is_empty() && input.proprietary.is_empty());
+        let bytes = psbt.serialize();
+        let (lock, left) = (world.coin.lock.clone(), world.keys_left());
+
+        let signed = world.sign(through, &bytes, &lock, size);
+        assert_eq!(signed, Ok(whole.clone()), "{through:?} {hybrid}");
+        assert_eq!(check_spend(&whole.0, &world.prevouts()), Ok(whole.1));
+        assert_eq!(left - world.keys_left(), u128::from(through == Shrincs));
+
+        // The same bytes again get the same answer, and no second one-time key is used up.
+        assert_eq!(world.sign(through, &bytes, &lock, size), Ok(whole.clone()), "{through:?} {hybrid}");
+        // So does a PSBT that names the hash type the leaf signs with.
+        let mut named = psbt.clone();
+        named.inputs[0].sighash_type = Some(through.rules().0.into());
+        assert_eq!(world.sign(through, &named.serialize(), &lock, size), Ok(whole), "{through:?} {hybrid}");
+        assert_eq!(left - world.keys_left(), u128::from(through == Shrincs));
+    }
+}
+
+/// One thing wrong with the PSBT, and what the signer answers. Nothing is signed for any of them.
+#[test]
+fn the_signer_refuses_a_psbt_with_one_thing_wrong() {
+    type Wrong = (fn(&mut Psbt, &World, Through), fn(Through) -> String);
+    let wrong: [Wrong; 9] = [
+        (|psbt, _, _| psbt.inputs[0].witness_utxo = None, |_| "the input has no previous output".into()),
+        (
+            |psbt, _, _| psbt.inputs[0].final_script_witness = Some(Witness::from_slice(&[[0u8; 132]])),
+            |_| "the input is signed already".into(),
+        ),
+        (
+            |psbt, _, _| psbt.inputs[0].final_script_sig = Some(ScriptBuf::from_bytes(vec![0x51])),
+            |_| "the input is signed already".into(),
+        ),
+        (
+            |psbt, world, _| {
+                psbt.inputs[0].witness_utxo.as_mut().unwrap().script_pubkey = world.change.script_pubkey.clone()
+            },
+            |_| "the input is not locked to these keys".into(),
+        ),
+        (
+            |psbt, _, _| {
+                let outpoint = OutPoint { txid: Txid::from_byte_array([8; 32]), vout: 0 };
+                psbt.unsigned_tx.input.push(TxIn { previous_output: outpoint, ..Default::default() });
+                psbt.inputs.push(psbt.inputs[0].clone());
+            },
+            |_| "the PSBT must spend one coin".into(),
+        ),
+        (
+            |psbt, _, _| {
+                psbt.unsigned_tx.input.clear();
+                psbt.inputs.clear();
+            },
+            |_| "the PSBT must spend one coin".into(),
+        ),
+        (
+            // The hash type the other leaf signs with.
+            |psbt, _, through| psbt.inputs[0].sighash_type = Some(through.other().rules().0.into()),
+            |through| {
+                let (asked, signs) = (through.other().rules().0, through.rules().0);
+                format!("the input asks for sighash type {asked}, not {signs}")
+            },
+        ),
+        (
+            |psbt, _, _| psbt.inputs[0].witness_utxo.as_mut().unwrap().value = PAY,
+            |_| "the outputs exceed the inputs".into(),
+        ),
+        (
+            |psbt, _, _| {
+                psbt.unsigned_tx.output.clear();
+                psbt.outputs.clear();
+            },
+            |_| "a transaction needs an input and an output".into(),
+        ),
+    ];
+    for (through, hybrid) in SIGNED_WITH {
+        let mut world = world_of(hybrid);
+        let (psbt, size) = world.request(through);
+        let (lock, left) = (world.coin.lock.clone(), world.keys_left());
+        for (index, (change, error)) in wrong.iter().enumerate() {
+            let mut psbt = psbt.clone();
+            change(&mut psbt, &world, through);
+            let answer = world.sign(through, &psbt.serialize(), &lock, size);
+            assert_eq!(answer, Err(error(through)), "{through:?} {hybrid} {index}");
+        }
+        assert_eq!(world.keys_left(), left);
+        assert!(world.sign(through, &psbt.serialize(), &lock, size).is_ok());
+    }
+}
+
+/// What is wrong is not in the PSBT: the bytes are no PSBT, the lock is another coin's, the signer
+/// does not hold the keys, or the SHRINCS signature would not be the size the fee was set for.
+#[test]
+fn the_signer_refuses_what_it_was_not_asked_to_sign_for() {
+    for (through, hybrid) in SIGNED_WITH {
+        let mut world = world_of(hybrid);
+        let (psbt, size) = world.request(through);
+        let bytes = psbt.serialize();
+        let (lock, change, left) = (world.coin.lock.clone(), world.change.clone(), world.keys_left());
+
+        for not_a_psbt in [&b""[..], b"not a PSBT", &bytes[..bytes.len() - 1]] {
+            assert!(world.sign(through, not_a_psbt, &lock, size).is_err(), "{through:?} {hybrid}");
+        }
+        // One PSBT, and nothing after it.
+        for more in [vec![0], bytes.clone()] {
+            let followed = world.sign(through, &[bytes.clone(), more].concat(), &lock, size);
+            assert_eq!(followed, Err("bytes follow the PSBT".into()), "{through:?} {hybrid}");
+        }
+        let other_lock = world.sign(through, &bytes, &change, size);
+        assert_eq!(other_lock, Err("the input is not locked to these keys".into()), "{through:?} {hybrid}");
+
+        // A signer made from another seed holds none of the keys.
+        let mut stranger = world_with(Signer::new([0x43; 32], Policy::Stateful).with_context(CONTEXT));
+        let unknown = stranger.sign(through, &bytes, &lock, size);
+        assert_eq!(unknown, Err("signer refused: UnknownKey".into()), "{through:?} {hybrid}");
+
+        // A lock's fields are public. One that its keys do not make is not signed for, whichever
+        // field is off: a stale control block would only be found out after the signature.
+        let stale: [fn(&mut Lock, &Lock); 8] = [
+            |lock, _| lock.shrincs_leaf.control_block[1] ^= 1,
+            |lock, _| lock.p521_leaf.control_block[32] ^= 1,
+            |lock, other| lock.p521_leaf.script = other.p521_leaf.script.clone(),
+            |lock, other| lock.shrincs_leaf.script = other.shrincs_leaf.script.clone(),
+            |lock, _| lock.shrincs_leaf.version = 0xC4,
+            |lock, other| lock.p521_key = other.p521_key,
+            |lock, other| lock.shrincs_key = other.shrincs_key,
+            |lock, _| {
+                let key = Signer::new([0x44; 32], Policy::Stateful).new_secp256k1_key();
+                lock.secp256k1_key = lock.secp256k1_key.xor(Some(key));
+            },
+        ];
+        for (index, change_one) in stale.iter().enumerate() {
+            let mut stale = lock.clone();
+            change_one(&mut stale, &change);
+            let answer = world.sign(through, &bytes, &stale, size);
+            assert_eq!(answer, Err("the lock is not the one its keys make".into()), "{through:?} {hybrid} {index}");
+        }
+
+        if through == Shrincs {
+            for other_size in [size - 1, size + 1, 5777] {
+                let answer = world.sign(through, &bytes, &lock, other_size);
+                assert_eq!(answer, Err(format!("signer refused: SizeChanged {{ now: {size} }}")));
+            }
+        }
+        assert_eq!(world.keys_left(), left);
+        assert!(world.sign(through, &bytes, &lock, size).is_ok());
+    }
+
+    // The hybrid key is two keys, and the signer needs both: here the secp256k1 one is another signer's.
+    let mut world = world();
+    let secp_key = Signer::new([0x43; 32], Policy::Stateful).new_secp256k1_key();
+    let lock = Lock::for_hybrid_keys(&world.coin.lock.p521_key, secp_key, &world.coin.lock.shrincs_key);
+    world.coin.txout.script_pubkey = lock.script_pubkey.clone();
+    world.coin.lock = lock.clone();
+    let (psbt, _) = world.request(P521);
+    assert_eq!(world.sign(P521, &psbt.serialize(), &lock, 0), Err("signer refused: UnknownKey".into()));
+}
+
+/// BDK is handed the coin's previous output, its whole previous transaction, or both, and writes
+/// what it was handed. The signer takes all three and answers them the same.
+#[test]
+fn the_signer_takes_the_previous_transaction_for_the_previous_output() {
+    for (through, hybrid) in SIGNED_WITH {
+        let mut world = world_of(hybrid);
+        let funding = world.fund();
+        let lock = world.coin.lock.clone();
+        let (output_only, size) = world.request(through);
+        let (transaction_only, _) = world.request_from(through, &funding);
+        assert_eq!(output_only.unsigned_tx, transaction_only.unsigned_tx);
+        let input = &transaction_only.inputs[0];
+        assert!(input.witness_utxo.is_none() && input.non_witness_utxo.as_ref() == Some(&funding));
+        let mut both = transaction_only.clone();
+        both.inputs[0].witness_utxo = Some(world.coin.txout.clone());
+
+        // With the previous transaction there, the signer checks the rest against it. Each row is
+        // the answer with the previous output there too, then without it. These come before
+        // anything is signed: a hash signed once gets its signature back for free, so a check
+        // that ran too late would not show in the count of one-time keys afterwards.
+        let left = world.keys_left();
+        let not_the_one = "the previous output is not the one in the previous transaction";
+        let another = "the previous transaction is not the one the input spends";
+        type Wrong = (fn(&mut Psbt), &'static str, Option<&'static str>);
+        let wrong: [Wrong; 5] = [
+            (|psbt| psbt.inputs[0].witness_utxo.as_mut().unwrap().value += Amount::from_sat(1), not_the_one, None),
+            (|psbt| psbt.inputs[0].witness_utxo.as_mut().unwrap().script_pubkey = ScriptBuf::new(), not_the_one, None),
+            (
+                |psbt| {
+                    psbt.inputs[0].non_witness_utxo.as_mut().unwrap().lock_time = absolute::LockTime::from_consensus(1)
+                },
+                another,
+                Some(another),
+            ),
+            (
+                |psbt| psbt.unsigned_tx.input[0].previous_output.vout = 2,
+                "the previous transaction has no output 2",
+                Some("the previous transaction has no output 2"),
+            ),
+            // Its first output is the same amount, to another lock.
+            (
+                |psbt| psbt.unsigned_tx.input[0].previous_output.vout = 0,
+                not_the_one,
+                Some("the input is not locked to these keys"),
+            ),
+        ];
+        for (index, (change, with_output, without)) in wrong.iter().enumerate() {
+            let mut psbt = both.clone();
+            change(&mut psbt);
+            let answer = world.sign(through, &psbt.serialize(), &lock, size);
+            assert_eq!(answer, Err(with_output.to_string()), "{through:?} {hybrid} {index}");
+            if let Some(without) = without {
+                psbt.inputs[0].witness_utxo = None;
+                let answer = world.sign(through, &psbt.serialize(), &lock, size);
+                assert_eq!(answer, Err(without.to_string()), "{through:?} {hybrid} {index}");
+            }
+        }
+        assert_eq!(world.keys_left(), left);
+
+        let signed = world.sign(through, &output_only.serialize(), &lock, size).unwrap();
+        assert_eq!(check_spend(&signed.0, &world.prevouts()), Ok(signed.1));
+        for psbt in [&transaction_only, &both] {
+            assert_eq!(world.sign(through, &psbt.serialize(), &lock, size), Ok(signed.clone()), "{through:?} {hybrid}");
+        }
+        // Three forms of one request, so one one-time key.
+        assert_eq!(left - world.keys_left(), u128::from(through == Shrincs));
+    }
+}
+
+/// With the previous output alone, the signer has the coin's amount from the PSBT and cannot tell a
+/// wrong one. It signs, and the signature is for the amount it was told: checked against the coin
+/// as it is, it is not valid. (With the previous transaction it refuses, as the test above shows.)
+#[test]
+fn a_psbt_that_lies_about_the_coin_gets_a_signature_for_the_lie() {
+    for (through, hybrid) in SIGNED_WITH {
+        let mut world = world_of(hybrid);
+        let (mut psbt, size) = world.request(through);
+        psbt.inputs[0].witness_utxo.as_mut().unwrap().value = COIN + Amount::from_sat(1);
+        let lock = world.coin.lock.clone();
+        let (tx, fee) = world.sign(through, &psbt.serialize(), &lock, size).unwrap();
+
+        let told = [psbt.inputs[0].witness_utxo.clone().unwrap()];
+        assert_eq!(check_spend(&tx, &told), Ok(fee), "{through:?} {hybrid}");
+        // The hybrid key's secp256k1 signature comes first, so it is the one found out.
+        let not_valid = if hybrid { through.not_valid().replace("P-521", "secp256k1") } else { through.not_valid() };
+        assert_eq!(check_spend(&tx, &world.prevouts()), Err(not_valid), "{through:?} {hybrid}");
+    }
 }
 
 /// What `bdk_wallet 3.2.1` answers for a P2MR coin handed in as `cargo run` hands in its P2TR ones,
