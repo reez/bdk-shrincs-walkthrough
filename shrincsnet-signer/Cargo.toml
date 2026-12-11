@@ -1,0 +1,23 @@
+[package]
+name = "shrincsnet-signer"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.85.0"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "DEMOWARE: the walkthrough's shrincsnet signer, for a wallet in Swift to call. NEVER for real funds."
+
+[lib]
+crate-type = ["lib", "cdylib", "staticlib"]
+
+# Writes the Swift file from the compiled library, as bdk-ffi's does.
+[[bin]]
+name = "uniffi-bindgen"
+path = "uniffi-bindgen.rs"
+
+[dependencies]
+bdk-shrincs-walkthrough = { path = ".." }
+# The same release the walkthrough pins, for its Bitcoin types.
+bdk_wallet = "=3.2.1"
+# The release bdk-ffi 3.x builds bdk-swift with.
+uniffi = { version = "=0.31.2", features = ["cli"] }

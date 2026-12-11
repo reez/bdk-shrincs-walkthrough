@@ -25,7 +25,7 @@ name = "shrincsnet"
 test = true
 
 [workspace]
-members = ["shrincs", "p521-schnorr"]
+members = ["shrincs", "p521-schnorr", "shrincsnet-signer"]
 
 # Hash-based signatures are hundreds of thousands of SHA-256 calls each, so the hashing code is
 # optimized even in debug and test builds. So is every dependency, to keep the printed timings fair.

@@ -1,0 +1,5 @@
+# Made by build-xcframework.sh.
+/Sources/
+/*.xcframework/
+/.build/
+/.swiftpm/
