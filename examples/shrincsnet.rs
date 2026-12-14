@@ -4,9 +4,9 @@
 //!
 //! [shrincsnet](https://shrincsnet.com) is a prototype signet. Its coins are test coins, nobody has
 //! reviewed its node, and its site says to expect the rules to change. This follows them as they
-//! are at commit `d8b7845` of `shrincsnet/bitcoin-dev` (branch `26-12-08-p2mr-shrincs-p521`), so
-//! one day it will stop working. Neither `cargo run` nor the tests need it. Their signet starts over
-//! when its rules change, as it did on 2026-12-09, and every spend made before then is gone from it.
+//! are at commit `52785a9` of `shrincsnet/bitcoin-dev` (branch `26-12-08-p2mr-shrincs-p521`), so
+//! one day it will stop working. Neither `cargo run` nor the tests need it. Their signet started
+//! over on 2026-12-09.
 //!
 //! One run, start to finish: make the keys, ask the faucet to pay their address, wait for the
 //! coin, spend it through its P-521 leaf, then spend the change of that through its SHRINCS leaf.
@@ -15,6 +15,10 @@
 //! refuse, then as it is.
 //! Pass `-- --hybrid` to require a secp256k1 signature alongside P-521 on the everyday leaf.
 //! The example then submits a broken copy of each component before the valid spend.
+//! Pass `-- --hashcover` instead for Hashcover's backup leaf, which their node enforces from block
+//! 1850: `<SHRINCS key> OP_CHECKSHRINCS` in an ordinary tapscript leaf (`0xC0`), signed under the
+//! context `bitcoin/tapscript` with the default hash type. The everyday leaf, BDK's calls and the
+//! signer's question about the size are the same.
 //!
 //! Their node has a Tripwire that turns the P-521 leaf off for good, for everyone. Once it is
 //! tripped only the backup is left, so the run goes straight to it.
@@ -24,7 +28,7 @@
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use bdk_shrincs_walkthrough::shrincsnet::{spend_p521, spend_shrincs, Coin, Lock, CONTEXT};
+use bdk_shrincs_walkthrough::shrincsnet::{spend_p521, spend_shrincs, Coin, Lock, CONTEXT, HASHCOVER_CONTEXT};
 use bdk_shrincs_walkthrough::signer::{Policy, Signer};
 use bdk_wallet::bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
 use bdk_wallet::bitcoin::hashes::{sha256, Hash};
@@ -181,20 +185,23 @@ fn send(tx: &Transaction, fee: Amount, witness: &str, corruptions: &[(usize, &st
 
 fn main() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
-    let hybrid = match (args.next().as_deref(), args.next()) {
-        (None, None) => false,
-        (Some("--hybrid"), None) => true,
-        _ => return Err("usage: cargo run --example shrincsnet [-- --hybrid]".into()),
+    let (hybrid, hashcover) = match (args.next().as_deref(), args.next()) {
+        (None, None) => (false, false),
+        (Some("--hybrid"), None) => (true, false),
+        (Some("--hashcover"), None) => (false, true),
+        _ => return Err("usage: cargo run --example shrincsnet [-- --hybrid | --hashcover]".into()),
     };
     let everyday = if hybrid { "P-521 + secp256k1" } else { "P-521" };
-    println!("A coin with a {everyday} leaf and a SHRINCS leaf, spent through each on shrincsnet.");
+    let backup = if hashcover { "Hashcover SHRINCS" } else { "SHRINCS" };
+    println!("A coin with a {everyday} leaf and a {backup} leaf, spent through each on shrincsnet.");
     println!("A prototype signet with test coins. DEMOWARE: never for real funds.\n");
 
     println!("1. THE KEYS AND THEIR ADDRESS");
     // A new seed each run. The signer's count of used one-time keys lives only as long as the run does.
     let mut seed = [0u8; 32];
     thread_rng().fill_bytes(&mut seed);
-    let mut signer = Signer::new(seed, Policy::Stateful).with_context(CONTEXT);
+    let context = if hashcover { HASHCOVER_CONTEXT } else { CONTEXT };
+    let mut signer = Signer::new(seed, Policy::Stateful).with_context(context);
     // Three locks, each on a P-521 key and a SHRINCS key of its own: the faucet's coin, the
     // change of the first spend, the change of the second.
     let mut new_lock = || {
@@ -202,13 +209,16 @@ fn main() -> Result<(), String> {
         let shrincs = signer.new_key();
         if hybrid {
             Lock::for_hybrid_keys(&p521, signer.new_secp256k1_key(), &shrincs)
+        } else if hashcover {
+            Lock::for_hashcover_keys(&p521, &shrincs)
         } else {
             Lock::for_keys(&p521, &shrincs)
         }
     };
     let (lock, second_lock, last_lock) = (new_lock(), new_lock(), new_lock());
     line("lock", "P2MR: OP_2 and the root of a tree of two leaves");
-    line("", format!("everyday: <{everyday} key> OP_CHECKSIG   backup: <SHRINCS key> OP_CHECKSIG"));
+    let backup_script = if hashcover { "<SHRINCS key> OP_CHECKSHRINCS (0xC0)" } else { "<SHRINCS key> OP_CHECKSIG" };
+    line("", format!("everyday: <{everyday} key> OP_CHECKSIG   backup: {backup_script}"));
     line("address", lock.address().to_string());
 
     println!("\n2. THE FAUCET PAYS IT");
@@ -284,7 +294,12 @@ fn main() -> Result<(), String> {
     let size = signer.next_signature_size(&coin.lock.shrincs_key).map_err(|refused| format!("{refused:?}"))?;
     line("size", format!("{size} bytes, says the signer: BDK cannot know it without asking"));
     let (tx, fee) = spend_shrincs(&mut host, &mut signer, &coin, pay_to, second, &last_lock, fee_rate)?;
-    send(&tx, fee, "signature and its hash type, leaf script, control block", &[(100, "SHRINCS")])?;
+    let witness = if hashcover {
+        "signature (default hash type, no byte), leaf script, control block"
+    } else {
+        "signature and its hash type, leaf script, control block"
+    };
+    send(&tx, fee, witness, &[(100, "SHRINCS")])?;
 
     if tripped {
         println!("\nshrincsnet's prototype node accepted the backup spend. The P-521 spend was not sent.");

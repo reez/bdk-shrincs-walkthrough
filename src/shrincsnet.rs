@@ -3,7 +3,7 @@
 //!
 //! [shrincsnet](https://shrincsnet.com) is a signet whose node enforces Pay-to-Merkle-Root (P2MR)
 //! outputs with SHRINCS and P-521 leaves. Its rules are in [`doc/p2mr-pqc.md`] of
-//! `shrincsnet/bitcoin-dev`, branch `26-12-08-p2mr-shrincs-p521`, commit `d8b7845`. Where the design
+//! `shrincsnet/bitcoin-dev`, branch `26-12-08-p2mr-shrincs-p521`, commit `52785a9`. Where the design
 //! leaves a choice open the rules are that team's own, nobody has reviewed the node, and its site
 //! says to expect them to change. This file follows that one commit.
 //!
@@ -21,10 +21,26 @@
 //! secp256k1). Its `key_version` is `0x06`. BIP 340 signs the transaction hash first, then
 //! P-521 signs the hash followed by the BIP 340 signature. The witness carries both in that order.
 //!
+//! With `Lock::for_hashcover_keys`, the backup uses Hashcover's [`bip-checkshrincs`] draft.
+//! From block 1850, shrincsnet follows Hashcover's reference node at `81b42da2ec` for `0xC0`
+//! leaves. It keeps its own rules for `0xC2` and `0xC4` leaves.
+//!
+//! | | backup, Hashcover |
+//! |---|---|
+//! | Leaf version | `0xC0`, ordinary tapscript |
+//! | Leaf script | `<48-byte SHRINCS key> OP_CHECKSHRINCS` (`0xD2`) |
+//! | Signature | 548 bytes and up, as the signer says |
+//! | Hash type | default, no byte |
+//! | `key_version` in the hash | `0x03` |
+//! | SHRINCS context | `bitcoin/tapscript` (`HASHCOVER_CONTEXT`) |
+//!
+//! Everything else is the same: the same tree of two leaves, BDK's same calls, and the same two
+//! halves.
+//!
 //! The P-521 leaf has no BIP draft. Its signature is shrincsnet's own choice, Schnorr over P-521,
 //! and the `p521-schnorr` crate beside this one makes and checks it.
 //!
-//! The SHRINCS leaf script is the one `cargo run` uses. Around it, four things differ from
+//! The `0xC2` leaf script is the one `cargo run` uses. Around it, four things differ from
 //! [`crate::wallet`]: the output is P2MR (`OP_2 <Merkle root>`, no key) and not P2TR with an
 //! unspendable key, the hash holds the key's flag and not zero, the signature ends in a hash type
 //! byte, and the SHRINCS context is empty and not `bitcoin-tx`.
@@ -40,10 +56,12 @@
 //!
 //! Nothing here talks to a network. `examples/shrincsnet.rs` does.
 //!
-//! [`doc/p2mr-pqc.md`]: https://github.com/shrincsnet/bitcoin-dev/blob/d8b7845/doc/p2mr-pqc.md
+//! [`doc/p2mr-pqc.md`]: https://github.com/shrincsnet/bitcoin-dev/blob/52785a9/doc/p2mr-pqc.md
+//! [`bip-checkshrincs`]: https://github.com/bitcoin-hashcover/bips/blob/8eb6515/bip-checkshrincs.md
 
 use bdk_wallet::bitcoin::hashes::{Hash, HashEngine};
-use bdk_wallet::bitcoin::opcodes::all::{OP_CHECKSIG, OP_PUSHNUM_2};
+use bdk_wallet::bitcoin::opcodes::all::{OP_CHECKSIG, OP_PUSHNUM_2, OP_RETURN_210};
+use bdk_wallet::bitcoin::opcodes::Opcode;
 use bdk_wallet::bitcoin::script::{Builder, Instruction, PushBytesBuf};
 use bdk_wallet::bitcoin::secp256k1::{schnorr, Message, Secp256k1, XOnlyPublicKey};
 use bdk_wallet::bitcoin::sighash::{Prevouts, SighashCache, TapSighash, TapSighashType};
@@ -57,15 +75,14 @@ use bdk_wallet::{TxOrdering, Wallet};
 use crate::signer::Signer;
 use crate::wallet::{self, check_amount, check_fee_rate, check_transaction, REPLACEABLE};
 
-/// The SHRINCS context string shrincsnet's node verifies under. A signer for it is made with
-/// [`Signer::with_context`].
+/// The SHRINCS context for the `0xC2` leaf. Set it with `Signer::with_context`.
 pub const CONTEXT: &[u8] = b"";
 /// The type of a SHRINCS key in a `0xC2` leaf: the first byte of the key in the script, and the
 /// `key_version` its signatures commit to.
 pub const SHRINCS_KEY_TYPE: u8 = 0x01;
 /// The size of every P-521 signature with the default hash type.
 pub const P521_SIGNATURE_BYTES: usize = p521_schnorr::SIGNATURE_BYTES;
-/// The leaf version SHRINCS keys sign under.
+/// The leaf version for flagged SHRINCS keys.
 const SHRINCS_LEAF: u8 = 0xC2;
 /// The leaf version P-521 keys sign under.
 const P521_LEAF: u8 = 0xC4;
@@ -75,6 +92,15 @@ const HYBRID_KEY_VERSION: u8 = 0x06;
 const BIP340_SIGNATURE_BYTES: usize = 64;
 /// A signature in a `0xC2` leaf ends in its hash type, which is never the default (zero).
 const SHRINCS_HASH_TYPE: TapSighashType = TapSighashType::All;
+/// The SHRINCS context for Hashcover's `OP_CHECKSHRINCS`. Set it with `Signer::with_context`.
+pub const HASHCOVER_CONTEXT: &[u8] = b"bitcoin/tapscript";
+/// The leaf version of BIP-342 tapscript, which Hashcover's SHRINCS leaf is.
+const TAPSCRIPT_LEAF: u8 = 0xC0;
+/// Hashcover's `OP_CHECKSHRINCS`, which was `OP_SUCCESS210`. rust-bitcoin names the byte after
+/// its meaning outside tapscript.
+const OP_CHECKSHRINCS: Opcode = OP_RETURN_210;
+/// The `key_version` that signatures for `OP_CHECKSHRINCS` commit to.
+const CHECKSHRINCS_KEY_VERSION: u8 = 0x03;
 
 fn leaf_hash(script: &Script, version: u8) -> TapLeafHash {
     TapLeafHash::from_script(script, LeafVersion::from_consensus(version).expect("even and not 0x50"))
@@ -83,7 +109,7 @@ fn leaf_hash(script: &Script, version: u8) -> TapLeafHash {
 /// One leaf of a coin's tree: what is revealed to spend through it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Leaf {
-    /// `0xC4` for the P-521 leaf, `0xC2` for the SHRINCS one.
+    /// `0xC4` for the P-521 leaf, `0xC2` for the SHRINCS one, or `0xC0` for Hashcover's.
     pub version: u8,
     pub script: ScriptBuf,
     /// One byte, the leaf version with its lowest bit set, then the hash of the other leaf.
@@ -102,6 +128,12 @@ impl Leaf {
     }
 }
 
+/// The two ways to lock the backup leaf to a SHRINCS key on shrincsnet.
+enum ShrincsLeaf {
+    Flagged,
+    Hashcover,
+}
+
 /// What locks a coin to a P-521 key and a SHRINCS key on shrincsnet.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Lock {
@@ -115,25 +147,41 @@ pub struct Lock {
 
 impl Lock {
     /// A tree of two leaves: `<P-521 key> OP_CHECKSIG` for everyday spends, and the SHRINCS leaf
-    /// `cargo run` uses as the backup. Their node lets anyone spend a tree of one leaf.
+    /// `cargo run` uses as the backup. Either of these leaves alone would let anyone spend.
     pub fn for_keys(p521_key: &[u8; 66], shrincs_key: &[u8; 48]) -> Lock {
-        Self::new(p521_key, None, shrincs_key)
+        Self::new(p521_key, None, shrincs_key, ShrincsLeaf::Flagged)
     }
 
     /// A P-521 + secp256k1 everyday leaf with a SHRINCS backup.
     pub fn for_hybrid_keys(p521_key: &[u8; 66], secp_key: XOnlyPublicKey, shrincs_key: &[u8; 48]) -> Lock {
-        Self::new(p521_key, Some(secp_key), shrincs_key)
+        Self::new(p521_key, Some(secp_key), shrincs_key, ShrincsLeaf::Flagged)
     }
 
-    fn new(p521_key: &[u8; 66], secp256k1_key: Option<XOnlyPublicKey>, shrincs_key: &[u8; 48]) -> Lock {
+    /// The same P-521 leaf as `Lock::for_keys`, with Hashcover's SHRINCS leaf as the backup:
+    /// `<SHRINCS key> OP_CHECKSHRINCS` in a leaf of version `0xC0`.
+    pub fn for_hashcover_keys(p521_key: &[u8; 66], shrincs_key: &[u8; 48]) -> Lock {
+        Self::new(p521_key, None, shrincs_key, ShrincsLeaf::Hashcover)
+    }
+
+    fn new(
+        p521_key: &[u8; 66],
+        secp256k1_key: Option<XOnlyPublicKey>,
+        shrincs_key: &[u8; 48],
+        backup: ShrincsLeaf,
+    ) -> Lock {
         let mut key = PushBytesBuf::from(p521_key);
         if let Some(secp_key) = secp256k1_key {
             key.extend_from_slice(&secp_key.serialize()).expect("98 bytes fit in a push");
         }
         let p521_script = Builder::new().push_slice(key).push_opcode(OP_CHECKSIG).into_script();
-        let shrincs_script = wallet::Lock::for_key(shrincs_key).leaf_script;
+        let (shrincs_version, shrincs_script) = match backup {
+            ShrincsLeaf::Flagged => (SHRINCS_LEAF, wallet::Lock::for_key(shrincs_key).leaf_script),
+            ShrincsLeaf::Hashcover => {
+                (TAPSCRIPT_LEAF, Builder::new().push_slice(shrincs_key).push_opcode(OP_CHECKSHRINCS).into_script())
+            }
+        };
         let p521 = leaf_hash(&p521_script, P521_LEAF);
-        let shrincs = leaf_hash(&shrincs_script, SHRINCS_LEAF);
+        let shrincs = leaf_hash(&shrincs_script, shrincs_version);
         // Leaf and branch hashes are those of BIP-341. There is no internal key and no tweak.
         let root = TapNodeHash::from_node_hashes(p521.into(), shrincs.into());
         let program = WitnessProgram::new(WitnessVersion::V2, root.as_byte_array()).expect("32 bytes");
@@ -143,7 +191,7 @@ impl Lock {
             shrincs_key: *shrincs_key,
             script_pubkey: ScriptBuf::new_witness_program(&program),
             p521_leaf: Leaf::new(P521_LEAF, p521_script, shrincs),
-            shrincs_leaf: Leaf::new(SHRINCS_LEAF, shrincs_script, p521),
+            shrincs_leaf: Leaf::new(shrincs_version, shrincs_script, p521),
         }
     }
 
@@ -160,9 +208,19 @@ impl Lock {
     }
 
     /// The weight BDK must budget for spending this coin through its SHRINCS leaf with a signature
-    /// of `signature_bytes`, which only the signer knows. The hash type byte is added here.
+    /// of `signature_bytes`, which only the signer knows. The hash type byte of a `0xC2` leaf is
+    /// added here. Hashcover's leaf signs with the default hash type, which has no byte.
     pub fn shrincs_satisfaction_weight(&self, signature_bytes: usize) -> Weight {
-        witness_weight(signature_bytes + 1, &self.shrincs_leaf)
+        let hash_type_bytes = usize::from(self.shrincs_leaf.version == SHRINCS_LEAF);
+        witness_weight(signature_bytes + hash_type_bytes, &self.shrincs_leaf)
+    }
+
+    fn backup(&self) -> Result<ShrincsLeaf, String> {
+        match self.shrincs_leaf.version {
+            SHRINCS_LEAF => Ok(ShrincsLeaf::Flagged),
+            TAPSCRIPT_LEAF => Ok(ShrincsLeaf::Hashcover),
+            _ => Err("the lock is not the one its keys make".into()),
+        }
     }
 }
 
@@ -300,7 +358,7 @@ fn previous_output(spent: OutPoint, input: &psbt::Input) -> Result<TxOut, String
 /// for another hash type than the leaf's, and a transaction that fails what a node checks before
 /// it runs a script ([`check_transaction`]).
 fn read_request(psbt: &[u8], lock: &Lock, hash_type: TapSighashType) -> Result<(Transaction, [TxOut; 1]), String> {
-    if *lock != Lock::new(&lock.p521_key, lock.secp256k1_key, &lock.shrincs_key) {
+    if *lock != Lock::new(&lock.p521_key, lock.secp256k1_key, &lock.shrincs_key, lock.backup()?) {
         return Err("the lock is not the one its keys make".into());
     }
     // `Psbt::deserialize` reads one PSBT and leaves whatever follows it unread.
@@ -363,8 +421,12 @@ pub fn sign_p521(signer: &Signer, psbt: &[u8], lock: &Lock) -> Result<(Transacti
 /// ([`Signer::next_signature_size`]). If the signature would be another size by now, the signer
 /// refuses and uses nothing up.
 ///
-/// `signer` must sign under [`CONTEXT`]. One that does not is found out by the check, after it has
-/// used up a one-time key.
+/// The leaf decides what is signed. In a `0xC2` leaf the hash has the key's flag in it and the
+/// signature ends in `SIGHASH_ALL`. In Hashcover's `0xC0` leaf the hash has `key_version` `0x03`
+/// and the default hash type, so no byte follows the signature.
+///
+/// `signer` must sign under `CONTEXT` for a `0xC2` leaf and `HASHCOVER_CONTEXT` for a `0xC0`
+/// one. One that does not is found out by the check, after it has used up a one-time key.
 ///
 /// Limit: as in [`sign_p521`], nobody is shown what the PSBT pays.
 pub fn sign_shrincs(
@@ -373,11 +435,17 @@ pub fn sign_shrincs(
     lock: &Lock,
     signature_bytes: usize,
 ) -> Result<(Transaction, Amount), String> {
-    let (tx, prevouts) = read_request(psbt, lock, SHRINCS_HASH_TYPE)?;
     let leaf = &lock.shrincs_leaf;
-    let hash = hash_to_sign(&tx, 0, &prevouts, leaf.hash(), SHRINCS_HASH_TYPE, SHRINCS_KEY_TYPE)?;
+    let (hash_type, key_version) = match lock.backup()? {
+        ShrincsLeaf::Flagged => (SHRINCS_HASH_TYPE, SHRINCS_KEY_TYPE),
+        ShrincsLeaf::Hashcover => (TapSighashType::Default, CHECKSHRINCS_KEY_VERSION),
+    };
+    let (tx, prevouts) = read_request(psbt, lock, hash_type)?;
+    let hash = hash_to_sign(&tx, 0, &prevouts, leaf.hash(), hash_type, key_version)?;
     let mut signature = signer.sign(&lock.shrincs_key, hash, signature_bytes).map_err(refused)?;
-    signature.push(SHRINCS_HASH_TYPE as u8);
+    if hash_type != TapSighashType::Default {
+        signature.push(hash_type as u8);
+    }
     finish(tx, &prevouts, signature, leaf)
 }
 
@@ -419,20 +487,24 @@ pub fn spend_shrincs(
 }
 
 /// Checks a finished spend against shrincsnet's rules, as far as its `doc/p2mr-pqc.md` gives them
-/// for these two kinds of leaf. First the transaction as a whole ([`check_transaction`]), then
-/// every input: the output is P2MR, the tree has two leaves or more, and the output commits to the
-/// leaf. Then, by the leaf's version:
+/// for these three kinds of leaf. First the transaction as a whole ([`check_transaction`]), then
+/// every input: the output is P2MR, the tree has two leaves or more (except below), and the output
+/// commits to the leaf. Then, by the leaf's version:
 ///
 /// * `0xC4`: one P-521 key or a P-521 + secp256k1 hybrid key followed by `OP_CHECKSIG`.
 ///   Each component must verify under the default hash type.
 /// * `0xC2`: the leaf is `<0x01 || key> OP_CHECKSIG`, and the signature ends in `SIGHASH_ALL` and
 ///   is a valid SHRINCS signature of the hash with the key's flag in it.
+/// * `0xC0`, Hashcover's: the leaf is `<key> OP_CHECKSHRINCS`, and the signature is a valid SHRINCS
+///   signature, under `HASHCOVER_CONTEXT`, of the hash with the default hash type and
+///   `key_version` `0x03`. This leaf runs in a tree of one leaf too.
 ///
 /// Returns the fee.
 ///
 /// This is the demo's own reading of their rules, so that the tests can run with no network. Their
-/// node is the judge. Limits: one hash type for each leaf, no annex, no other script, and nothing
-/// about their Tripwire, which turns the P-521 leaf off for the whole network.
+/// node is the judge. Limits: one hash type for each leaf, no annex, no other script, nothing
+/// about their Tripwire, which turns the P-521 leaf off for the whole network, and nothing about
+/// the height from which their node enforces Hashcover (1850).
 pub fn check_spend(tx: &Transaction, prevouts: &[TxOut]) -> Result<Amount, String> {
     let fee = check_transaction(tx, prevouts)?;
     for (index, prevout) in prevouts.iter().enumerate() {
@@ -451,14 +523,15 @@ pub fn check_spend(tx: &Transaction, prevouts: &[TxOut]) -> Result<Amount, Strin
         if control_block.is_empty() || (control_block.len() - 1) % 32 != 0 || control_block.len() > 1 + 32 * 128 {
             return Err("the control block is not one byte and a Merkle branch".into());
         }
-        if control_block.len() == 1 {
-            return Err("the tree has a single leaf, which anyone can spend: no script would run".into());
-        }
         let version = match control_block[0] {
             byte if byte == P521_LEAF | 1 => P521_LEAF,
             byte if byte == SHRINCS_LEAF | 1 => SHRINCS_LEAF,
-            _ => return Err("the leaf version is not 0xC2 or 0xC4".into()),
+            byte if byte == TAPSCRIPT_LEAF | 1 => TAPSCRIPT_LEAF,
+            _ => return Err("the leaf version is not 0xC0, 0xC2 or 0xC4".into()),
         };
+        if control_block.len() == 1 && version != TAPSCRIPT_LEAF {
+            return Err("the tree has a single leaf, which anyone can spend: no script would run".into());
+        }
         let leaf_hash = leaf_hash(Script::from_bytes(leaf_script), version);
         let root = control_block[1..].chunks(32).fold(TapNodeHash::from(leaf_hash), |node, sibling| {
             TapNodeHash::from_node_hashes(node, TapNodeHash::from_byte_array(sibling.try_into().expect("32 bytes")))
@@ -468,6 +541,14 @@ pub fn check_spend(tx: &Transaction, prevouts: &[TxOut]) -> Result<Amount, Strin
         }
         if version == P521_LEAF {
             check_p521_leaf(tx, index, prevouts, leaf_hash, leaf_script, signature)?;
+        } else if version == TAPSCRIPT_LEAF {
+            if leaf_script.len() != 50 || leaf_script[0] != 48 || leaf_script[49] != OP_CHECKSHRINCS.to_u8() {
+                return Err("the leaf is not <SHRINCS key> OP_CHECKSHRINCS".into());
+            }
+            let hash = hash_to_sign(tx, index, prevouts, leaf_hash, TapSighashType::Default, CHECKSHRINCS_KEY_VERSION)?;
+            if !shrincs::shrincs_verify(&hash, signature, HASHCOVER_CONTEXT, &leaf_script[1..49]) {
+                return Err(format!("the SHRINCS signature of input {index} is not valid for this transaction"));
+            }
         } else {
             if leaf_script.len() != 51
                 || leaf_script[0] != 49
