@@ -3,11 +3,11 @@
 //! node agrees is what `cargo run --example shrincsnet` shows.
 //!
 //! A rule that holds for both leaves is tested on both ([`LEAVES`]), and a rule of the signer's on
-//! the hybrid key as well ([`SIGNED_WITH`]).
+//! the hybrid key as well ([`SIGNED_WITH`]). The tests at the end are of Hashcover's backup leaf.
 
 use bdk_shrincs_walkthrough::shrincsnet::{
     build_payment, check_spend, hash_to_sign, sign_p521, sign_shrincs, spend_p521, spend_shrincs, Coin, Leaf, Lock,
-    CONTEXT, P521_SIGNATURE_BYTES, SHRINCS_KEY_TYPE,
+    CONTEXT, HASHCOVER_CONTEXT, P521_SIGNATURE_BYTES, SHRINCS_KEY_TYPE,
 };
 use bdk_shrincs_walkthrough::signer::{Policy, Refused, Signer};
 use bdk_shrincs_walkthrough::wallet;
@@ -514,23 +514,19 @@ fn the_check_refuses_a_spend_with_one_thing_wrong() {
             ("its first bit changed", with_witness(&tx, |w| w[0][0] ^= 0x80), prevouts.clone(), not_valid),
             ("an output changed after signing", paid_elsewhere, prevouts.clone(), not_valid),
             ("a coin worth one sat more", tx.clone(), worth_more, not_valid),
-            (
-                "leaf version 0xC0",
-                with_witness(&tx, |w| w[2][0] = 0xC1),
-                prevouts.clone(),
-                "the leaf version is not 0xC2 or 0xC4",
-            ),
+            // Hashcover's leaf version, with this leaf's script, which the output does not commit to.
+            ("leaf version 0xC0", with_witness(&tx, |w| w[2][0] = 0xC1), prevouts.clone(), commit),
             (
                 "leaf version 0xC6",
                 with_witness(&tx, |w| w[2][0] = 0xC7),
                 prevouts.clone(),
-                "the leaf version is not 0xC2 or 0xC4",
+                "the leaf version is not 0xC0, 0xC2 or 0xC4",
             ),
             (
                 "the version's lowest bit not set",
                 with_witness(&tx, |w| w[2][0] &= 0xFE),
                 prevouts.clone(),
-                "the leaf version is not 0xC2 or 0xC4",
+                "the leaf version is not 0xC0, 0xC2 or 0xC4",
             ),
             // The script and the branch are right, under the other leaf's version.
             (
@@ -1141,4 +1137,214 @@ fn the_fee_rate_and_the_amount_are_checked_first() {
         assert!(world.spend_at(through, COIN, rate()).is_err(), "{through:?}");
         assert_eq!(world.keys_left(), left);
     }
+}
+
+/// Hashcover's backup beside the same P-521 leaf: a push of the bare 48-byte key, then
+/// `OP_CHECKSHRINCS` (`0xD2`), in a leaf of version `0xC0`.
+#[test]
+fn the_hashcover_lock_keeps_the_p521_leaf_beside_a_checkshrincs_leaf() {
+    let flagged = world().coin.lock;
+    let lock = Lock::for_hashcover_keys(&flagged.p521_key, &flagged.shrincs_key);
+
+    let script = ScriptBuf::from_bytes([&[48][..], &flagged.shrincs_key, &[0xD2]].concat());
+    assert_eq!(lock.shrincs_leaf.script, script);
+    assert_eq!(lock.p521_leaf.script, flagged.p521_leaf.script);
+    let (p521, shrincs) = (leaf_hash(0xC4, &lock.p521_leaf.script), leaf_hash(0xC0, &script));
+    assert_eq!(lock.script_pubkey, p2mr(&branch_hash(p521, shrincs)));
+    assert_eq!((lock.p521_leaf.version, lock.shrincs_leaf.version), (0xC4, 0xC0));
+    assert_eq!(lock.p521_leaf.control_block.to_vec(), [&[0xC5][..], &shrincs].concat());
+    assert_eq!(lock.shrincs_leaf.control_block.to_vec(), [&[0xC1][..], &p521].concat());
+    assert!(lock.address().to_string().starts_with("tb1z"), "{}", lock.address());
+    assert_ne!(lock.script_pubkey, flagged.script_pubkey);
+
+    // The everyday leaf weighs what it did. The backup is two bytes lighter: no flag byte on the
+    // key, and no hash type byte after the signature.
+    assert_eq!(lock.p521_satisfaction_weight(), flagged.p521_satisfaction_weight());
+    assert_eq!(lock.shrincs_satisfaction_weight(548) + Weight::from_wu(2), flagged.shrincs_satisfaction_weight(548));
+}
+
+/// The same BDK calls build a spend through either SHRINCS leaf, for the size the signer says. At
+/// 4 sat/vB a weight unit costs one sat, so the fee in sats is the signed spend's weight: for the
+/// key's first signature, its second, which is bigger, and a stateless one after a restore.
+#[test]
+fn both_shrincs_leaves_pay_a_sat_a_weight_unit_at_4_sat_per_vb() {
+    let a_sat_a_weight_unit = FeeRate::from_sat_per_vb(4).unwrap();
+    // The witness items, then the weight, of each spend in turn.
+    let flagged = [([549, 51, 33], 1141), ([565, 51, 33], 1157), ([5778, 51, 33], 6370)];
+    let hashcover = [([548, 50, 33], 1139), ([564, 50, 33], 1155), ([5777, 50, 33], 6368)];
+    for (is_hashcover, spends) in [(false, flagged), (true, hashcover)] {
+        let context = if is_hashcover { HASHCOVER_CONTEXT } else { CONTEXT };
+        let mut world = world_with(Signer::new([0x42; 32], Policy::Stateful).with_context(context));
+        if is_hashcover {
+            let lock = Lock::for_hashcover_keys(&world.coin.lock.p521_key, &world.coin.lock.shrincs_key);
+            world.coin.txout.script_pubkey = lock.script_pubkey.clone();
+            world.coin.lock = lock;
+        }
+        for (step, (sizes, weight)) in spends.into_iter().enumerate() {
+            if step == 2 {
+                world.signer.restore_from_seed();
+            }
+            let size = world.signer.next_signature_size(&world.coin.lock.shrincs_key).unwrap();
+            let (tx, fee) = world.spend_at(Shrincs, PAY, a_sat_a_weight_unit).unwrap();
+            let name = format!("Hashcover: {is_hashcover}, spend {step}");
+            assert_eq!(witness(&tx)[0].len(), size + usize::from(!is_hashcover), "{name}");
+            assert_eq!(witness(&tx).iter().map(Vec::len).collect::<Vec<_>>(), sizes, "{name}");
+            assert_eq!(tx.weight().to_wu(), weight, "{name}");
+            assert_eq!(fee.to_sat(), weight, "{name}");
+            assert_eq!(check_spend(&tx, &world.prevouts()), Ok(fee), "{name}");
+        }
+    }
+}
+
+/// What Hashcover's signature commits to: the default hash type, `key_version` `0x03` and the
+/// context `bitcoin/tapscript`. One of them otherwise, or the signature's shape or the leaf
+/// otherwise, and the check refuses the spend.
+#[test]
+fn the_check_refuses_a_hashcover_spend_with_one_thing_wrong() {
+    let mut world = world_with(Signer::new([0x42; 32], Policy::Stateful).with_context(HASHCOVER_CONTEXT));
+    let key = world.coin.lock.shrincs_key;
+    let lock = Lock::for_hashcover_keys(&world.coin.lock.p521_key, &key);
+    // The same key's signature in its 0xC2 leaf, from a signer under that leaf's context.
+    let flagged_signature = witness(&world_of(false).spend(Shrincs).unwrap().0)[0].clone();
+    world.coin.txout.script_pubkey = lock.script_pubkey.clone();
+    world.coin.lock = lock.clone();
+    let (tx, fee) = world.spend(Shrincs).unwrap();
+    let prevouts = world.prevouts();
+    assert_eq!(check_spend(&tx, &prevouts), Ok(fee));
+    assert_eq!(witness(&tx)[0][0], 0xFE, "a stateful signature, with no byte after it");
+
+    let leaf = TapLeafHash::from_byte_array(leaf_hash(0xC0, &lock.shrincs_leaf.script));
+    let mut signed_over = |hash_type: TapSighashType, key_version: u8| {
+        let hash = hash_to_sign(&tx, 0, &prevouts, leaf, hash_type, key_version).unwrap();
+        let size = world.signer.next_signature_size(&key).unwrap();
+        world.signer.sign(&key, hash, size).unwrap()
+    };
+    let flag = signed_over(TapSighashType::Default, SHRINCS_KEY_TYPE);
+    let zero = signed_over(TapSighashType::Default, 0);
+    let all = signed_over(TapSighashType::All, 0x03);
+    let not_valid = Shrincs.not_valid();
+    let not_the_leaf = "the leaf is not <SHRINCS key> OP_CHECKSHRINCS";
+    let commit = "the output does not commit to this leaf";
+
+    let cases: Vec<(&str, Transaction, &str)> = vec![
+        ("one bit changed", with_witness(&tx, |w| w[0][100] ^= 1), &not_valid),
+        ("a hash type byte after it", with_witness(&tx, |w| w[0].push(0x01)), &not_valid),
+        ("an empty signature", with_witness(&tx, |w| w[0].clear()), &not_valid),
+        ("the 0xC2 leaf's signature", with_witness(&tx, |w| w[0] = flagged_signature.clone()), &not_valid),
+        ("signed over the key's flag", with_witness(&tx, |w| w[0] = flag.clone()), &not_valid),
+        ("signed over key_version 0", with_witness(&tx, |w| w[0] = zero.clone()), &not_valid),
+        // Their node takes this one. The check takes the default hash type only.
+        (
+            "signed over SIGHASH_ALL, with its byte",
+            with_witness(&tx, |w| w[0] = [&all[..], &[0x01]].concat()),
+            &not_valid,
+        ),
+        ("the 0xC2 leaf's version", with_witness(&tx, |w| w[2][0] = 0xC3), commit),
+    ];
+    for (name, tx, expected) in cases {
+        refuses(&tx, &prevouts, expected, name);
+    }
+
+    // The same signature in another tree whose leaf is not the bare key and OP_CHECKSHRINCS.
+    let flagged_key = [&[49, SHRINCS_KEY_TYPE][..], &key, &[0xD2]].concat();
+    let checksig = [&[48][..], &key, &[OP_CHECKSIG.to_u8()]].concat();
+    for (name, script) in [("a flagged key", flagged_key), ("OP_CHECKSIG", checksig)] {
+        let script = ScriptBuf::from_bytes(script);
+        let (script_pubkey, control_block) = tree_of_two(0xC0, &script);
+        let tx = with_witness(&tx, |w| {
+            w[1] = script.to_bytes();
+            w[2] = control_block;
+        });
+        refuses(&tx, &[TxOut { value: COIN, script_pubkey }], not_the_leaf, name);
+    }
+
+    // A signer under the 0xC2 leaf's context: `spend_shrincs` checks what it made and hands
+    // nothing out.
+    let mut other_context = world_with(Signer::new([0x42; 32], Policy::Stateful).with_context(CONTEXT));
+    other_context.coin.txout.script_pubkey = lock.script_pubkey.clone();
+    other_context.coin.lock = lock;
+    assert_eq!(other_context.spend(Shrincs).map(drop), Err(not_valid));
+}
+
+/// Hashcover's leaf runs in a tree of one leaf, where a `0xC2` or `0xC4` leaf would let anyone
+/// spend.
+#[test]
+fn the_check_takes_a_hashcover_tree_of_one_leaf() {
+    let mut world = world_with(Signer::new([0x42; 32], Policy::Stateful).with_context(HASHCOVER_CONTEXT));
+    let key = world.coin.lock.shrincs_key;
+    let lock = Lock::for_hashcover_keys(&world.coin.lock.p521_key, &key);
+    let only_leaf = leaf_hash(0xC0, &lock.shrincs_leaf.script);
+    let prevouts = vec![TxOut { value: COIN, script_pubkey: p2mr(&only_leaf) }];
+    let (pay_to, weight) = (world.pay_to(), lock.shrincs_satisfaction_weight(548));
+    let tx =
+        build_payment(&mut world.host, &world.coin, weight, pay_to, PAY, &world.change, rate()).unwrap().unsigned_tx;
+    let hash = hash_to_sign(&tx, 0, &prevouts, TapLeafHash::from_byte_array(only_leaf), TapSighashType::Default, 0x03)
+        .unwrap();
+    let signature = world.signer.sign(&key, hash, 548).unwrap();
+    let tx = with_witness(&tx, |w| *w = vec![signature, lock.shrincs_leaf.script.to_bytes(), vec![0xC1]]);
+    assert!(check_spend(&tx, &prevouts).is_ok());
+    refuses(&with_witness(&tx, |w| w[0][100] ^= 1), &prevouts, &Shrincs.not_valid(), "one bit changed");
+}
+
+/// The signer's half for Hashcover's leaf, on BDK's PSBT bytes: it signs for the size it said and
+/// for a lock it would have built, with the default hash type, and refuses before it uses up a
+/// one-time key otherwise.
+#[test]
+fn the_signer_signs_hashcovers_leaf_for_the_size_it_said() {
+    let mut world = world_with(Signer::new([0x42; 32], Policy::Stateful).with_context(HASHCOVER_CONTEXT));
+    let lock = Lock::for_hashcover_keys(&world.coin.lock.p521_key, &world.coin.lock.shrincs_key);
+    world.coin.txout.script_pubkey = lock.script_pubkey.clone();
+    world.coin.lock = lock.clone();
+    let size = world.signer.next_signature_size(&lock.shrincs_key).unwrap();
+    assert_eq!(size, 548);
+    let weight = lock.shrincs_satisfaction_weight(size);
+    let pay_to = world.pay_to();
+    let psbt = build_payment(&mut world.host, &world.coin, weight, pay_to.clone(), PAY, &world.change, rate()).unwrap();
+    let left = world.keys_left();
+
+    let mut asks_all = psbt.clone();
+    asks_all.inputs[0].sighash_type = Some(TapSighashType::All.into());
+    let mut flagged_leaf = lock.clone();
+    flagged_leaf.shrincs_leaf = Lock::for_keys(&lock.p521_key, &lock.shrincs_key).shrincs_leaf;
+    let cases: Vec<(&str, Vec<u8>, &Lock, usize, String)> = vec![
+        (
+            "a PSBT that asks for SIGHASH_ALL",
+            asks_all.serialize(),
+            &lock,
+            size,
+            "the input asks for sighash type SIGHASH_ALL, not SIGHASH_DEFAULT".into(),
+        ),
+        (
+            "the 0xC2 leaf in its place",
+            psbt.serialize(),
+            &flagged_leaf,
+            size,
+            "the lock is not the one its keys make".into(),
+        ),
+        (
+            "a size the signer did not say",
+            psbt.serialize(),
+            &lock,
+            size + 16,
+            format!("signer refused: {:?}", Refused::SizeChanged { now: size }),
+        ),
+    ];
+    for (name, bytes, lock, size, expected) in cases {
+        assert_eq!(sign_shrincs(&mut world.signer, &bytes, lock, size).map(drop), Err(expected), "{name}");
+    }
+    assert_eq!(world.keys_left(), left);
+
+    let (tx, fee) = sign_shrincs(&mut world.signer, &psbt.serialize(), &lock, size).unwrap();
+    assert_eq!(check_spend(&tx, &world.prevouts()), Ok(fee));
+    assert_eq!(witness(&tx)[0].len(), 548);
+    assert_eq!(world.keys_left(), left - 1);
+
+    // The key has signed once, so its next signature is bigger. A payment built for the old size
+    // is refused, and nothing is used up.
+    let next = world.signer.next_signature_size(&lock.shrincs_key).unwrap();
+    assert!(next > size);
+    let stale = build_payment(&mut world.host, &world.coin, weight, pay_to, PAY / 2, &world.change, rate()).unwrap();
+    let refused = sign_shrincs(&mut world.signer, &stale.serialize(), &lock, size).map(drop);
+    assert_eq!(refused, Err(format!("signer refused: {:?}", Refused::SizeChanged { now: next })));
+    assert_eq!(world.keys_left(), left - 1);
 }

@@ -24,6 +24,10 @@ one is spent through each.
 `cargo run --example shrincsnet -- --hybrid` uses a P-521 + secp256k1 everyday leaf.
 Their node refuses the spend if either signature is broken.
 
+`cargo run --example shrincsnet -- --hashcover` keeps the P-521 leaf and uses
+[Hashcover](https://hashcover.org)'s [`OP_CHECKSHRINCS`](https://github.com/bitcoin-hashcover/bips/blob/8eb6515/bip-checkshrincs.md)
+in a `0xC0` backup leaf. BDK builds the spend the same way, using the signature size the signer reports.
+
 ## What works
 
 - [`rust-bitcoin`](https://github.com/rust-bitcoin/rust-bitcoin) builds the `0xC2` leaf script, the control
@@ -128,5 +132,6 @@ before it uses up a one-time key.
 [Apache 2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option. The SHRINCS specification and
 reference code that `shrincs/` is ported from are CC0-1.0 or MIT. The two sample proofs in
 `shrincs/tests/vectors/foundation/` are Foundation's, under the MIT license kept beside them. The P-521
-vectors in `p521-schnorr/tests/vectors/shrincsnet/` and the hybrid vectors in `tests/vectors/shrincsnet/`
-are from shrincsnet's node, under the MIT license kept beside each set.
+vectors in `p521-schnorr/tests/vectors/shrincsnet/` and the hybrid and Hashcover vectors in
+`tests/vectors/shrincsnet/` are from shrincsnet's node, and the Hashcover vectors in
+`tests/vectors/hashcover/` are from Hashcover's, under the MIT license kept beside each set.
