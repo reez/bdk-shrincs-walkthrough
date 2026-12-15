@@ -13,9 +13,12 @@
 //! [`Signer::sign_p521`]) and secp256k1 keys for hybrid spends. Neither scheme uses a counter
 //! when signing.
 
+use std::collections::BTreeMap;
+
 use bdk_wallet::bitcoin::secp256k1::{Keypair, Message, Secp256k1, XOnlyPublicKey};
 use p521_schnorr::SecretKey as P521SecretKey;
 use shrincs::hash::sha256;
+use shrincs::params::SHRINCS_CTX_MAX_SIZE;
 use shrincs::{shrincs_keygen, shrincs_sign, signature_size, TreeStructure};
 
 use crate::CONTEXT;
@@ -38,6 +41,8 @@ pub enum Policy {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refused {
     UnknownKey,
+    /// The key's signing context exceeds the SHRINCS limit of 255 bytes.
+    ContextTooLong,
     /// The signature would not be the size the wallet set the fee for (the counter moved since it
     /// asked). Nothing was used up; the wallet should ask again and rebuild.
     SizeChanged {
@@ -48,10 +53,12 @@ pub enum Refused {
 struct Key {
     secret: [u8; 82],
     public: [u8; 48],
+    /// A key made for a particular context keeps it even if the signer's default changes.
+    context: Option<&'static [u8]>,
     /// The next unused one-time key. `None`: none may be used, sign statelessly.
     next_one_time_key: Option<u64>,
-    /// Hashes already signed, so that asking twice costs nothing.
-    signed: Vec<([u8; 32], Vec<u8>)>,
+    /// Previously returned signatures, indexed by the context and hash they cover.
+    signed: BTreeMap<(&'static [u8], [u8; 32]), Vec<u8>>,
 }
 
 /// A pretend signing device.
@@ -59,7 +66,7 @@ pub struct Signer {
     seed: [u8; 32],
     policy: Policy,
     tree: TreeStructure,
-    /// The SHRINCS context string every signature is made under.
+    /// The default SHRINCS context for keys made by `new_key`.
     context: &'static [u8],
     keys: Vec<Key>,
     /// P-521 secret keys and their public keys.
@@ -74,8 +81,7 @@ impl Signer {
         Signer { seed, policy, tree, context: CONTEXT, keys: Vec::new(), p521_keys: Vec::new(), secp_keys: Vec::new() }
     }
 
-    /// Signs under another context string than [`CONTEXT`]. No draft fixes one, and a network that
-    /// checks these signatures has picked its own (`crate::shrincsnet` uses an empty one).
+    /// Sets the context for keys made by `new_key`, including those already made.
     pub fn with_context(mut self, context: &'static [u8]) -> Self {
         self.context = context;
         self
@@ -85,18 +91,33 @@ impl Signer {
     /// laptop), and only the signer can do it. How key number `n` follows from the seed is made up
     /// here; no standard exists yet.
     pub fn new_key(&mut self) -> [u8; 48] {
+        self.make_key(None)
+    }
+
+    /// Makes the next key in the same sequence, bound to this context. A signer can hold
+    /// coins under different rules without starting a second set of counters from the same seed.
+    pub fn new_key_with_context(&mut self, context: &'static [u8]) -> [u8; 48] {
+        self.make_key(Some(context))
+    }
+
+    fn make_key(&mut self, context: Option<&'static [u8]>) -> [u8; 48] {
         let n = (self.keys.len() as u32).to_le_bytes();
         let mut key_seed = [0u8; 48];
         key_seed[..32].copy_from_slice(&sha256(&[&self.seed, &n, &[0]]));
         key_seed[32..].copy_from_slice(&sha256(&[&self.seed, &n, &[1]])[..16]);
         let (secret, public) = shrincs_keygen(&key_seed, TREE).expect("valid tree");
         let next_one_time_key = (self.policy == Policy::Stateful).then_some(0);
-        self.keys.push(Key { secret, public, next_one_time_key, signed: Vec::new() });
+        self.keys.push(Key { secret, public, context, next_one_time_key, signed: BTreeMap::new() });
         public
     }
 
     pub fn has_key(&self, public: &[u8; 48]) -> bool {
         self.keys.iter().any(|key| key.public == *public)
+    }
+
+    pub(crate) fn signing_context(&self, public: &[u8; 48]) -> Result<&'static [u8], Refused> {
+        let key = self.keys.iter().find(|key| key.public == *public).ok_or(Refused::UnknownKey)?;
+        Ok(key.context.unwrap_or(self.context))
     }
 
     /// How large the next signature of this key will be. Reading this uses nothing up, so a wallet
@@ -117,8 +138,12 @@ impl Signer {
     pub fn would_sign(&self, public: &[u8; 48], hash: &[u8; 32], expected_bytes: usize) -> Result<(), Refused> {
         let next = self.next_signature_size(public)?;
         let key = self.keys.iter().find(|key| key.public == *public).ok_or(Refused::UnknownKey)?;
-        // A hash signed before gets the same signature back, so that signature's size is what counts.
-        let now = key.signed.iter().find(|(signed, _)| signed == hash).map_or(next, |(_, signature)| signature.len());
+        let context = key.context.unwrap_or(self.context);
+        if context.len() > SHRINCS_CTX_MAX_SIZE {
+            return Err(Refused::ContextTooLong);
+        }
+        // A repeat request gets the cached signature, so its size is what counts.
+        let now = key.signed.get(&(context, *hash)).map_or(next, Vec::len);
         if now == expected_bytes {
             Ok(())
         } else {
@@ -128,14 +153,15 @@ impl Signer {
 
     /// Signs a 32-byte transaction hash, if the signature will be `expected_bytes` long.
     ///
-    /// The same hash again returns the same signature and uses nothing up. A new hash uses the
+    /// The same hash and context return the same signature and use nothing up. A new pair uses the
     /// next one-time key; a real device writes the new count to rollback-proof storage before it
     /// signs.
     pub fn sign(&mut self, public: &[u8; 48], hash: [u8; 32], expected_bytes: usize) -> Result<Vec<u8>, Refused> {
         self.would_sign(public, &hash, expected_bytes)?;
-        let (tree, context) = (self.tree, self.context);
+        let tree = self.tree;
         let key = self.keys.iter_mut().find(|key| key.public == *public).ok_or(Refused::UnknownKey)?;
-        if let Some((_, signature)) = key.signed.iter().find(|(signed, _)| *signed == hash) {
+        let context = key.context.unwrap_or(self.context);
+        if let Some(signature) = key.signed.get(&(context, hash)) {
             return Ok(signature.clone());
         }
         let one_time_key = key.next_one_time_key.filter(|&next| (next as u128) < tree.stateful_capacity());
@@ -143,7 +169,7 @@ impl Signer {
             key.next_one_time_key = used.checked_add(1);
         }
         let signature = shrincs_sign(&hash, context, &key.secret, one_time_key, None).expect("valid key and counter");
-        key.signed.push((hash, signature.clone()));
+        key.signed.insert((context, hash), signature.clone());
         Ok(signature)
     }
 

@@ -7,7 +7,7 @@
 //!
 //! | The wallet asks | With |
 //! |---|---|
-//! | a new address, and the weight of a spend through its P-521 leaf | [`ShrincsnetSigner::new_address`] |
+//! | a new address, and the weight of a spend through its P-521 leaf | `new_address` or `new_hashcover_address` |
 //! | how large the next SHRINCS signature is, and that spend's weight | [`ShrincsnetSigner::shrincs_budget`] |
 //! | a PSBT signed through the P-521 leaf | [`ShrincsnetSigner::sign_p521`] |
 //! | a PSBT signed through the SHRINCS leaf | [`ShrincsnetSigner::sign_shrincs`] |
@@ -26,7 +26,7 @@
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use bdk_shrincs_walkthrough::shrincsnet::{self, Lock, CONTEXT};
+use bdk_shrincs_walkthrough::shrincsnet::{self, Lock, CONTEXT, HASHCOVER_CONTEXT};
 use bdk_shrincs_walkthrough::signer::{Policy, Signer};
 use bdk_wallet::bitcoin::base64::prelude::{Engine, BASE64_STANDARD};
 use bdk_wallet::bitcoin::consensus::encode::serialize_hex;
@@ -108,6 +108,18 @@ struct State {
     locks: Vec<Lock>,
 }
 
+impl State {
+    fn remember(&mut self, lock: Lock) -> SignerAddress {
+        let address = SignerAddress {
+            address: lock.address().to_string(),
+            script_pubkey: lock.script_pubkey.to_bytes(),
+            p521_satisfaction_weight: lock.p521_satisfaction_weight().to_wu(),
+        };
+        self.locks.push(lock);
+        address
+    }
+}
+
 /// The walkthrough's pretend signing device for shrincsnet.
 #[derive(uniffi::Object)]
 pub struct ShrincsnetSigner {
@@ -136,8 +148,8 @@ fn answer(signed: Result<(Transaction, Amount), String>) -> Result<SignedSpend, 
 
 #[uniffi::export]
 impl ShrincsnetSigner {
-    /// A signer whose keys all follow from `seed`, which must be 32 bytes. Address number `n` is
-    /// the same for every signer made from the seed, whatever the policy.
+    /// A signer whose keys all follow from `seed`, which must be 32 bytes. To recover the
+    /// same addresses, repeat the same sequence of address calls, under either policy.
     #[uniffi::constructor]
     pub fn new(seed: Vec<u8>, policy: SigningPolicy) -> Result<Arc<Self>, SignerError> {
         let seed: [u8; 32] = seed.try_into().map_err(|_| SignerError::Seed)?;
@@ -149,20 +161,23 @@ impl ShrincsnetSigner {
         Ok(Arc::new(ShrincsnetSigner { state: Mutex::new(State { signer, locks: Vec::new() }) }))
     }
 
-    /// Makes the next P-521 key and the next SHRINCS key, and the address of a coin locked to both.
+    /// Makes the next address with a P-521 leaf and a flagged SHRINCS key in a 0xC2 leaf.
     /// Slow: a SHRINCS key takes tens of milliseconds to make. A signer made again from its seed
     /// has to make its addresses again, in order, before it can sign for them.
     pub fn new_address(&self) -> SignerAddress {
         let mut state = self.state();
         let p521_key = state.signer.new_p521_key();
         let lock = Lock::for_keys(&p521_key, &state.signer.new_key());
-        let address = SignerAddress {
-            address: lock.address().to_string(),
-            script_pubkey: lock.script_pubkey.to_bytes(),
-            p521_satisfaction_weight: lock.p521_satisfaction_weight().to_wu(),
-        };
-        state.locks.push(lock);
-        address
+        state.remember(lock)
+    }
+
+    /// Makes the next address with a P-521 leaf and Hashcover's OP_CHECKSHRINCS backup.
+    /// Both address calls draw from one key sequence. Keep track of which was used at each index.
+    pub fn new_hashcover_address(&self) -> SignerAddress {
+        let mut state = self.state();
+        let p521_key = state.signer.new_p521_key();
+        let shrincs_key = state.signer.new_key_with_context(HASHCOVER_CONTEXT);
+        state.remember(Lock::for_hashcover_keys(&p521_key, &shrincs_key))
     }
 
     /// How large the next SHRINCS signature of `address` will be. Asking uses nothing up.

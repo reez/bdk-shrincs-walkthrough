@@ -28,6 +28,9 @@ Their node refuses the spend if either signature is broken.
 [Hashcover](https://hashcover.org)'s [`OP_CHECKSHRINCS`](https://github.com/bitcoin-hashcover/bips/blob/8eb6515/bip-checkshrincs.md)
 in a `0xC0` backup leaf. BDK builds the spend the same way, using the signature size the signer reports.
 
+In Swift, call `newAddress()` or `newHashcoverAddress()` on the [same signer](shrincsnet-signer/src/lib.rs).
+To recover both kinds of address, replay the calls in the same order with `.statelessOnly`.
+
 ## What works
 
 - [`rust-bitcoin`](https://github.com/rust-bitcoin/rust-bitcoin) builds the `0xC2` leaf script, the control

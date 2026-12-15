@@ -732,7 +732,9 @@ fn the_check_refuses_a_shrincs_signature_under_cargo_runs_context() {
     assert_eq!(check_spend(&tx, &other_context.prevouts()), not_valid);
     // `spend_shrincs` checks what it made, so it does not hand that out.
     let mut other_context = world_with(Signer::new([0x42; 32], Policy::Stateful));
-    assert_eq!(other_context.spend(Shrincs).map(drop), not_valid.map(drop));
+    let left = other_context.keys_left();
+    assert_eq!(other_context.spend(Shrincs).map(drop), Err("wrong SHRINCS context for this leaf".into()));
+    assert_eq!(other_context.keys_left(), left);
     // A P-521 signature has no context: the same signer's everyday spend is fine.
     assert!(other_context.spend(P521).is_ok());
 }
@@ -1258,12 +1260,86 @@ fn the_check_refuses_a_hashcover_spend_with_one_thing_wrong() {
         refuses(&tx, &[TxOut { value: COIN, script_pubkey }], not_the_leaf, name);
     }
 
-    // A signer under the 0xC2 leaf's context: `spend_shrincs` checks what it made and hands
-    // nothing out.
+    // Refuse before signing. After correcting the context the same PSBT still fits the budget.
     let mut other_context = world_with(Signer::new([0x42; 32], Policy::Stateful).with_context(CONTEXT));
     other_context.coin.txout.script_pubkey = lock.script_pubkey.clone();
     other_context.coin.lock = lock;
-    assert_eq!(other_context.spend(Shrincs).map(drop), Err(not_valid));
+    let (psbt, size) = other_context.request(Shrincs);
+    let bytes = psbt.serialize();
+    let lock = other_context.coin.lock.clone();
+    let left = other_context.keys_left();
+    let rejected = sign_shrincs(&mut other_context.signer, &bytes, &lock, size);
+    assert_eq!(other_context.keys_left(), left);
+    assert_eq!(rejected, Err("wrong SHRINCS context for this leaf".into()));
+    other_context.signer = other_context.signer.with_context(HASHCOVER_CONTEXT);
+    let signed = sign_shrincs(&mut other_context.signer, &bytes, &lock, size).unwrap();
+    assert_eq!(check_spend(&signed.0, &other_context.prevouts()), Ok(signed.1));
+    assert_eq!(sign_shrincs(&mut other_context.signer, &bytes, &lock, size).unwrap(), signed);
+    assert_eq!(other_context.keys_left(), left - 1);
+}
+
+#[test]
+fn a_key_keeps_its_context_when_the_default_changes() {
+    let mut signer = Signer::new([0x42; 32], Policy::Stateful);
+    let flagged = signer.new_key_with_context(CONTEXT);
+    let hashcover = signer.new_key_with_context(HASHCOVER_CONTEXT);
+    let hash = [7; 32];
+    for (key, own, other) in [(flagged, CONTEXT, HASHCOVER_CONTEXT), (hashcover, HASHCOVER_CONTEXT, CONTEXT)] {
+        signer = signer.with_context(other);
+        let signature = signer.sign(&key, hash, 548).unwrap();
+        assert!(shrincs::shrincs_verify(&hash, &signature, own, &key));
+        assert!(!shrincs::shrincs_verify(&hash, &signature, other, &key));
+        signer = signer.with_context(own);
+        assert_eq!(signer.sign(&key, hash, 548).unwrap(), signature);
+        assert_eq!(signer.one_time_keys_left(&key), 31);
+    }
+    signer.restore_from_seed();
+    for (key, own) in [(flagged, CONTEXT), (hashcover, HASHCOVER_CONTEXT)] {
+        let signature = signer.sign(&key, hash, 5777).unwrap();
+        assert!(shrincs::shrincs_verify(&hash, &signature, own, &key));
+    }
+}
+
+#[test]
+fn an_oversized_context_costs_no_one_time_key() {
+    let mut signer = Signer::new([0x42; 32], Policy::Stateful).with_context(&[1; 256]);
+    let bound = signer.new_key_with_context(&[2; 256]);
+    let default = signer.new_key();
+    let limit = signer.new_key_with_context(&[3; 255]);
+    let hash = [7; 32];
+    for key in [bound, default] {
+        assert_eq!(signer.would_sign(&key, &hash, 548), Err(Refused::ContextTooLong));
+        assert_eq!(signer.sign(&key, hash, 548), Err(Refused::ContextTooLong));
+        assert_eq!(signer.one_time_keys_left(&key), 32);
+    }
+    let signature = signer.sign(&limit, hash, 548).unwrap();
+    assert!(shrincs::shrincs_verify(&hash, &signature, &[3; 255], &limit));
+    assert_eq!(signer.one_time_keys_left(&limit), 31);
+    signer = signer.with_context(CONTEXT);
+    assert!(signer.sign(&default, hash, 548).is_ok());
+    assert_eq!(signer.sign(&bound, hash, 548), Err(Refused::ContextTooLong));
+    assert_eq!(signer.one_time_keys_left(&bound), 32);
+    signer.restore_from_seed();
+    assert_eq!(signer.sign(&bound, hash, 5777), Err(Refused::ContextTooLong));
+}
+
+/// The same hash under two contexts needs two signatures. Going back to either context
+/// returns its own signature without using another one-time key.
+#[test]
+fn a_cached_signature_belongs_to_its_context() {
+    let mut signer = Signer::new([0x42; 32], Policy::Stateful).with_context(CONTEXT);
+    let key = signer.new_key();
+    let hash = [7; 32];
+    let first = signer.sign(&key, hash, 548).unwrap();
+    signer = signer.with_context(HASHCOVER_CONTEXT);
+    assert_eq!(signer.sign(&key, hash, 548), Err(Refused::SizeChanged { now: 564 }));
+    let second = signer.sign(&key, hash, 564).unwrap();
+    assert!(shrincs::shrincs_verify(&hash, &first, CONTEXT, &key));
+    assert!(shrincs::shrincs_verify(&hash, &second, HASHCOVER_CONTEXT, &key));
+    assert_eq!(signer.sign(&key, hash, 564).unwrap(), second);
+    signer = signer.with_context(CONTEXT);
+    assert_eq!(signer.sign(&key, hash, 548).unwrap(), first);
+    assert_eq!(signer.one_time_keys_left(&key), 30);
 }
 
 /// Hashcover's leaf runs in a tree of one leaf, where a `0xC2` or `0xC4` leaf would let anyone

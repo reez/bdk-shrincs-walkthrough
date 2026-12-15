@@ -425,8 +425,8 @@ pub fn sign_p521(signer: &Signer, psbt: &[u8], lock: &Lock) -> Result<(Transacti
 /// signature ends in `SIGHASH_ALL`. In Hashcover's `0xC0` leaf the hash has `key_version` `0x03`
 /// and the default hash type, so no byte follows the signature.
 ///
-/// `signer` must sign under `CONTEXT` for a `0xC2` leaf and `HASHCOVER_CONTEXT` for a `0xC0`
-/// one. One that does not is found out by the check, after it has used up a one-time key.
+/// The key must sign under `CONTEXT` for a `0xC2` leaf and `HASHCOVER_CONTEXT` for a `0xC0`
+/// one. A mismatch is refused before signing, so it costs no one-time key.
 ///
 /// Limit: as in [`sign_p521`], nobody is shown what the PSBT pays.
 pub fn sign_shrincs(
@@ -436,11 +436,14 @@ pub fn sign_shrincs(
     signature_bytes: usize,
 ) -> Result<(Transaction, Amount), String> {
     let leaf = &lock.shrincs_leaf;
-    let (hash_type, key_version) = match lock.backup()? {
-        ShrincsLeaf::Flagged => (SHRINCS_HASH_TYPE, SHRINCS_KEY_TYPE),
-        ShrincsLeaf::Hashcover => (TapSighashType::Default, CHECKSHRINCS_KEY_VERSION),
+    let (hash_type, key_version, context) = match lock.backup()? {
+        ShrincsLeaf::Flagged => (SHRINCS_HASH_TYPE, SHRINCS_KEY_TYPE, CONTEXT),
+        ShrincsLeaf::Hashcover => (TapSighashType::Default, CHECKSHRINCS_KEY_VERSION, HASHCOVER_CONTEXT),
     };
     let (tx, prevouts) = read_request(psbt, lock, hash_type)?;
+    if signer.signing_context(&lock.shrincs_key).map_err(refused)? != context {
+        return Err("wrong SHRINCS context for this leaf".into());
+    }
     let hash = hash_to_sign(&tx, 0, &prevouts, leaf.hash(), hash_type, key_version)?;
     let mut signature = signer.sign(&lock.shrincs_key, hash, signature_bytes).map_err(refused)?;
     if hash_type != TapSighashType::Default {

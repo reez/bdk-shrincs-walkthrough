@@ -230,6 +230,44 @@ fn a_psbt_as_text_is_signed_as_the_walkthrough_signs_its_bytes() {
     }
 }
 
+/// Both address calls advance the same key sequence. Restoring it takes the same calls in
+/// the same order. The addresses remember their own context and budget.
+#[test]
+fn one_signer_spends_both_kinds_of_backup() {
+    let signer = ShrincsnetSigner::new(SEED.to_vec(), SigningPolicy::Stateful).unwrap();
+    let flagged = signer.new_address();
+    let hashcover = signer.new_hashcover_address();
+    let change = signer.new_address();
+    let restored = ShrincsnetSigner::new(SEED.to_vec(), SigningPolicy::StatelessOnly).unwrap();
+    assert_eq!(restored.new_address(), flagged);
+    assert_eq!(restored.new_hashcover_address(), hashcover);
+    assert_eq!(restored.new_address(), change);
+
+    let mut keys = Signer::new(SEED, Policy::StatelessOnly);
+    let original = Lock::for_keys(&keys.new_p521_key(), &keys.new_key());
+    let backup = Lock::for_hashcover_keys(&keys.new_p521_key(), &keys.new_key());
+    let next = Lock::for_keys(&keys.new_p521_key(), &keys.new_key());
+    let mut host = Wallet::create(EXTERNAL, INTERNAL).network(Network::Signet).create_wallet_no_persist().unwrap();
+    let rate = FeeRate::from_sat_per_vb(4).unwrap();
+    for (address, lock, vout, weight) in [(&hashcover, backup, 0, 1139), (&flagged, original, 1, 1141)] {
+        assert_eq!(address.address, lock.address().to_string());
+        let outpoint = OutPoint { txid: Txid::from_byte_array([7; 32]), vout };
+        let txout = TxOut { value: COIN, script_pubkey: lock.script_pubkey.clone() };
+        let coin = Coin { outpoint, txout, lock };
+        let budget = signer.shrincs_budget(address.address.clone()).unwrap();
+        assert_eq!(budget.signature_bytes, 548);
+        let pay_to = host.peek_address(KeychainKind::External, 0).script_pubkey();
+        let cost = Weight::from_wu(budget.satisfaction_weight);
+        let psbt = build_payment(&mut host, &coin, cost, pay_to, PAY, &next, rate).unwrap();
+        let signed = signer.sign_shrincs(psbt.to_string(), address.address.clone(), budget.signature_bytes).unwrap();
+        let tx: Transaction = deserialize_hex(&signed.transaction).unwrap();
+        assert_eq!(tx.weight().to_wu(), weight);
+        assert_eq!(check_spend(&tx, &[coin.txout]), Ok(Amount::from_sat(weight)));
+        assert_eq!(signer.shrincs_budget(address.address.clone()).unwrap().signature_bytes, 564);
+    }
+    assert_eq!(signer.shrincs_budget(change.address).unwrap().signature_bytes, 548);
+}
+
 /// What the signer answers when it will not sign. No refusal uses up a one-time key.
 #[test]
 fn the_signer_says_why_it_refuses() {
@@ -320,6 +358,7 @@ fn the_function_picks_the_leaf() {
 extern "C" {
     fn uniffi_shrincsnet_signer_checksum_constructor_shrincsnetsigner_new() -> u16;
     fn uniffi_shrincsnet_signer_checksum_method_shrincsnetsigner_new_address() -> u16;
+    fn uniffi_shrincsnet_signer_checksum_method_shrincsnetsigner_new_hashcover_address() -> u16;
     fn uniffi_shrincsnet_signer_checksum_method_shrincsnetsigner_shrincs_budget() -> u16;
     fn uniffi_shrincsnet_signer_checksum_method_shrincsnetsigner_sign_p521() -> u16;
     fn uniffi_shrincsnet_signer_checksum_method_shrincsnetsigner_sign_shrincs() -> u16;
@@ -333,6 +372,7 @@ fn every_call_is_there_for_swift() {
         [
             uniffi_shrincsnet_signer_checksum_constructor_shrincsnetsigner_new(),
             uniffi_shrincsnet_signer_checksum_method_shrincsnetsigner_new_address(),
+            uniffi_shrincsnet_signer_checksum_method_shrincsnetsigner_new_hashcover_address(),
             uniffi_shrincsnet_signer_checksum_method_shrincsnetsigner_shrincs_budget(),
             uniffi_shrincsnet_signer_checksum_method_shrincsnetsigner_sign_p521(),
             uniffi_shrincsnet_signer_checksum_method_shrincsnetsigner_sign_shrincs(),
