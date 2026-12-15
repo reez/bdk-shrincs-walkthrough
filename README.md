@@ -31,6 +31,11 @@ in a `0xC0` backup leaf. BDK builds the spend the same way, using the signature 
 In Swift, call `newAddress()` or `newHashcoverAddress()` on the [same signer](shrincsnet-signer/src/lib.rs).
 To recover both kinds of address, replay the calls in the same order with `.statelessOnly`.
 
+In the [BDK Swift wallet test](https://github.com/reez/BDKSwiftExampleWallet/blob/22122ca1f02155cd77f4c317964aaf8a36f2f59b/BDKSwiftExampleWalletTests/Service/BDKSwiftExampleWalletShrincsnetWalletServiceTests.swift#L315-L403),
+stateless signing cost 5,229 sats more than the first stateful signature at 4 sat/vB
+for both Delving and HashCover. The iOS app's [stateless Delving spend on SHRINCSnet](https://mempool.shrincsnet.com/tx/1f8243b25090a1e801a923356b071ff1068ec2e5ddb387f12d4b228cc592bd93)
+matched the test's 6,370 sat fee.
+
 ## What works
 
 - [`rust-bitcoin`](https://github.com/rust-bitcoin/rust-bitcoin) builds the `0xC2` leaf script, the control
