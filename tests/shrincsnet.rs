@@ -1424,3 +1424,80 @@ fn the_signer_signs_hashcovers_leaf_for_the_size_it_said() {
     assert_eq!(refused, Err(format!("signer refused: {:?}", Refused::SizeChanged { now: next })));
     assert_eq!(world.keys_left(), left - 1);
 }
+
+/// The two tapscript leaves spend the same coin independently. Both proofs must reconstruct
+/// the same output, and the everyday signature must also verify with rust-bitcoin's sighash.
+#[test]
+fn standalone_hashcover_uses_secp256k1_and_a_separate_shrincs_leaf() {
+    use bdk_shrincs_walkthrough::shrincsnet::HashcoverLock;
+    let mut host = Wallet::create(EXTERNAL, INTERNAL).network(Network::Signet).create_wallet_no_persist().unwrap();
+    let pay = host.peek_address(KeychainKind::External, 0).script_pubkey();
+    for (policy, size, backup_fee) in [(Policy::Stateful, 548, 1139), (Policy::StatelessOnly, 5777, 6368)] {
+        let mut signer = Signer::new([43; 32], policy);
+        let key = signer.new_secp256k1_key();
+        let backup = signer.new_key_with_context(HASHCOVER_CONTEXT);
+        let lock = HashcoverLock::for_keys(key, &backup);
+        let change =
+            HashcoverLock::for_keys(signer.new_secp256k1_key(), &signer.new_key_with_context(HASHCOVER_CONTEXT));
+        let everyday_script = Builder::new().push_x_only_key(&key).push_opcode(OP_CHECKSIG).into_script();
+        let backup_script = Builder::new()
+            .push_slice(backup)
+            .push_opcode(bdk_wallet::bitcoin::opcodes::all::OP_RETURN_210)
+            .into_script();
+        let hashes = [leaf_hash(0xc0, &everyday_script), leaf_hash(0xc0, &backup_script)];
+        let output = p2mr(&branch_hash(hashes[0], hashes[1]));
+        assert_eq!(lock.address().script_pubkey(), output);
+        assert_eq!(lock.script_pubkey(), output.as_script());
+        let prevouts = [TxOut { value: COIN, script_pubkey: output }];
+        for (is_backup, weight, script, sibling, expected) in [
+            (false, lock.secp256k1_satisfaction_weight(), &everyday_script, hashes[1], 637),
+            (true, lock.shrincs_satisfaction_weight(size), &backup_script, hashes[0], backup_fee),
+        ] {
+            let mut builder = host.build_tx();
+            let input = psbt::Input { witness_utxo: Some(prevouts[0].clone()), ..Default::default() };
+            let point = OutPoint { txid: Txid::from_byte_array([7; 32]), vout: 0 };
+            builder.add_foreign_utxo_with_sequence(point, input, weight, Sequence::ENABLE_RBF_NO_LOCKTIME).unwrap();
+            builder
+                .manually_selected_only()
+                .only_witness_utxo()
+                .ordering(TxOrdering::Untouched)
+                .add_recipient(pay.clone(), PAY)
+                .drain_to(change.script_pubkey().to_owned())
+                .fee_rate(FeeRate::from_sat_per_vb(4).unwrap());
+            let plan = builder.finish().unwrap();
+            let request = plan.serialize();
+            assert!(change.sign_secp256k1(&signer, &request).is_err());
+            assert_eq!(signer.next_signature_size(&backup).unwrap(), size);
+            let (mut tx, fee) = if is_backup {
+                lock.sign_shrincs(&mut signer, &request, size).unwrap()
+            } else {
+                lock.sign_secp256k1(&signer, &request).unwrap()
+            };
+            assert_eq!(tx.compute_txid(), plan.unsigned_tx.compute_txid());
+            assert_eq!(check_spend(&tx, &prevouts).unwrap(), fee);
+            assert_eq!((fee.to_sat(), tx.weight().to_wu()), (expected, expected));
+            let mut items = tx.input[0].witness.to_vec();
+            assert_eq!(items[1], script.as_bytes());
+            assert_eq!(items[2], [&[0xc1][..], &sibling].concat());
+            if is_backup {
+                assert_eq!(items[0].len(), size);
+            } else {
+                let hash = SighashCache::new(&tx)
+                    .taproot_script_spend_signature_hash(
+                        0,
+                        &Prevouts::All(&prevouts),
+                        script.tapscript_leaf_hash(),
+                        TapSighashType::Default,
+                    )
+                    .unwrap();
+                let sig = schnorr::Signature::from_slice(&items[0]).unwrap();
+                Secp256k1::verification_only()
+                    .verify_schnorr(&sig, &Message::from_digest(hash.to_byte_array()), &key)
+                    .unwrap();
+            }
+            items[0][3] ^= 1;
+            tx.input[0].witness = Witness::from_slice(&items);
+            assert!(check_spend(&tx, &prevouts).is_err());
+        }
+    }
+}
