@@ -359,13 +359,14 @@ extern "C" {
     fn uniffi_shrincsnet_signer_checksum_constructor_shrincsnetsigner_new() -> u16;
     fn uniffi_shrincsnet_signer_checksum_method_shrincsnetsigner_new_address() -> u16;
     fn uniffi_shrincsnet_signer_checksum_method_shrincsnetsigner_new_hashcover_address() -> u16;
+    fn uniffi_shrincsnet_signer_checksum_method_shrincsnetsigner_new_standalone_hashcover_address() -> u16;
     fn uniffi_shrincsnet_signer_checksum_method_shrincsnetsigner_shrincs_budget() -> u16;
     fn uniffi_shrincsnet_signer_checksum_method_shrincsnetsigner_sign_p521() -> u16;
+    fn uniffi_shrincsnet_signer_checksum_method_shrincsnetsigner_sign_secp256k1() -> u16;
     fn uniffi_shrincsnet_signer_checksum_method_shrincsnetsigner_sign_shrincs() -> u16;
 }
 
-/// Swift can make the signer and ask it each of the four things. This does not build if one of
-/// them stops being exported.
+/// Linking fails if any signer call stops being exported to Swift.
 #[test]
 fn every_call_is_there_for_swift() {
     let checksums = unsafe {
@@ -373,8 +374,10 @@ fn every_call_is_there_for_swift() {
             uniffi_shrincsnet_signer_checksum_constructor_shrincsnetsigner_new(),
             uniffi_shrincsnet_signer_checksum_method_shrincsnetsigner_new_address(),
             uniffi_shrincsnet_signer_checksum_method_shrincsnetsigner_new_hashcover_address(),
+            uniffi_shrincsnet_signer_checksum_method_shrincsnetsigner_new_standalone_hashcover_address(),
             uniffi_shrincsnet_signer_checksum_method_shrincsnetsigner_shrincs_budget(),
             uniffi_shrincsnet_signer_checksum_method_shrincsnetsigner_sign_p521(),
+            uniffi_shrincsnet_signer_checksum_method_shrincsnetsigner_sign_secp256k1(),
             uniffi_shrincsnet_signer_checksum_method_shrincsnetsigner_sign_shrincs(),
         ]
     };
@@ -382,4 +385,96 @@ fn every_call_is_there_for_swift() {
     distinct.sort_unstable();
     distinct.dedup();
     assert_eq!(distinct.len(), checksums.len());
+}
+
+#[test]
+fn standalone_hashcover_spends_either_tapscript_leaf() {
+    use bdk_wallet::bitcoin::secp256k1::{schnorr, Message, Secp256k1, XOnlyPublicKey};
+    use bdk_wallet::bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
+    use bdk_wallet::bitcoin::taproot::TapLeafHash;
+    use bdk_wallet::bitcoin::{psbt, ScriptBuf, Sequence, Witness};
+    use bdk_wallet::TxOrdering;
+
+    let mut host = Wallet::create(EXTERNAL, INTERNAL).network(Network::Signet).create_wallet_no_persist().unwrap();
+    let pay = host.peek_address(KeychainKind::External, 0).script_pubkey();
+    for (policy, size, expected) in [(SigningPolicy::Stateful, 548, 1139), (SigningPolicy::StatelessOnly, 5777, 6368)] {
+        let signer = ShrincsnetSigner::new(SEED.to_vec(), policy).unwrap();
+        let address = signer.new_standalone_hashcover_address();
+        let change = signer.new_standalone_hashcover_address();
+        let other = signer.new_hashcover_address();
+        let restore = ShrincsnetSigner::new(SEED.to_vec(), SigningPolicy::StatelessOnly).unwrap();
+        assert_eq!(restore.new_standalone_hashcover_address(), address);
+        assert_eq!(restore.new_standalone_hashcover_address(), change);
+        assert_eq!(restore.new_hashcover_address(), other);
+        assert_ne!(address, change);
+        assert_eq!(address.secp256k1_satisfaction_weight, 134);
+        let budget = signer.shrincs_budget(address.address.clone()).unwrap();
+        assert_eq!(budget.signature_bytes, size);
+        let prevout = TxOut { value: COIN, script_pubkey: ScriptBuf::from_bytes(address.script_pubkey) };
+        let mut spends = Vec::new();
+        for (backup, weight, fee) in [(false, 134, 637), (true, budget.satisfaction_weight, expected)] {
+            let mut builder = host.build_tx();
+            let input = psbt::Input { witness_utxo: Some(prevout.clone()), ..Default::default() };
+            let point = OutPoint { txid: Txid::from_byte_array([7; 32]), vout: 0 };
+            builder
+                .add_foreign_utxo_with_sequence(point, input, Weight::from_wu(weight), Sequence::ENABLE_RBF_NO_LOCKTIME)
+                .unwrap();
+            builder
+                .manually_selected_only()
+                .only_witness_utxo()
+                .ordering(TxOrdering::Untouched)
+                .add_recipient(pay.clone(), PAY)
+                .drain_to(ScriptBuf::from_bytes(change.script_pubkey.clone()))
+                .fee_rate(FeeRate::from_sat_per_vb(4).unwrap());
+            let psbt = builder.finish().unwrap();
+            let request = psbt.to_string();
+            assert!(signer.sign_p521(request.clone(), address.address.clone()).is_err());
+            assert!(signer.sign_secp256k1(request.clone(), other.address.clone()).is_err());
+            assert!(signer.sign_secp256k1(request.clone(), change.address.clone()).is_err());
+            assert!(signer.sign_shrincs(request.clone(), address.address.clone(), size + 1).is_err());
+            assert_eq!(signer.shrincs_budget(address.address.clone()).unwrap(), budget);
+            let signed = if backup {
+                signer.sign_shrincs(request, address.address.clone(), size).unwrap()
+            } else {
+                signer.sign_secp256k1(request, address.address.clone()).unwrap()
+            };
+            let mut tx: Transaction = deserialize_hex(&signed.transaction).unwrap();
+            assert_eq!(tx.compute_txid(), psbt.unsigned_tx.compute_txid());
+            assert_eq!((signed.fee, tx.weight().to_wu(), psbt.fee().unwrap().to_sat()), (fee, fee, fee));
+            let prevouts = std::slice::from_ref(&prevout);
+            assert_eq!(check_spend(&tx, prevouts).unwrap().to_sat(), fee);
+            let mut items = tx.input[0].witness.to_vec();
+            assert_eq!(items.len(), 3);
+            assert_eq!(items[2][0], 0xc1);
+            assert_eq!(items[2].len(), 33);
+            if backup {
+                assert_eq!((items[0].len(), items[1].len(), items[1][0], items[1][49]), (size as usize, 50, 48, 0xd2));
+            } else {
+                assert_eq!((items[0].len(), items[1].len(), items[1][0], items[1][33]), (64, 34, 32, 0xac));
+                let leaf = TapLeafHash::from_script(
+                    bdk_wallet::bitcoin::Script::from_bytes(&items[1]),
+                    bdk_wallet::bitcoin::taproot::LeafVersion::TapScript,
+                );
+                let hash = SighashCache::new(&tx)
+                    .taproot_script_spend_signature_hash(0, &Prevouts::All(prevouts), leaf, TapSighashType::Default)
+                    .unwrap();
+                let key = XOnlyPublicKey::from_slice(&items[1][1..33]).unwrap();
+                Secp256k1::verification_only()
+                    .verify_schnorr(
+                        &schnorr::Signature::from_slice(&items[0]).unwrap(),
+                        &Message::from_digest(hash.to_byte_array()),
+                        &key,
+                    )
+                    .unwrap();
+            }
+            spends.push(items.clone());
+            items[0][3] ^= 1;
+            tx.input[0].witness = Witness::from_slice(&items);
+            assert!(check_spend(&tx, prevouts).is_err());
+        }
+        for i in 0..2 {
+            let sibling = bdk_wallet::bitcoin::Script::from_bytes(&spends[1 - i][1]).tapscript_leaf_hash();
+            assert_eq!(&spends[i][2][1..], sibling.as_byte_array());
+        }
+    }
 }

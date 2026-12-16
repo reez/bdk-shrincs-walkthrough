@@ -31,8 +31,9 @@ in a `0xC0` backup leaf. BDK builds the spend the same way, using the signature 
 `cargo run --example compare_hashcover` compares standalone Hashcover (secp256k1 + a separate
 SHRINCS backup) with both P-521 configurations. It prints fees and minimum input amounts offline.
 
-In Swift, call `newAddress()` or `newHashcoverAddress()` on the [same signer](shrincsnet-signer/src/lib.rs).
-To recover both kinds of address, replay the calls in the same order with `.statelessOnly`.
+In Swift, `newStandaloneHashcoverAddress()` pairs secp256k1 with a SHRINCS backup.
+`newAddress()` and `newHashcoverAddress()` keep P-521 for everyday spends.
+To recover addresses, replay the calls in order on the [signer](shrincsnet-signer/src/lib.rs) with `.statelessOnly`.
 
 In the [BDK Swift wallet test](https://github.com/reez/BDKSwiftExampleWallet/blob/22122ca1f02155cd77f4c317964aaf8a36f2f59b/BDKSwiftExampleWalletTests/Service/BDKSwiftExampleWalletShrincsnetWalletServiceTests.swift#L315-L403),
 stateless signing cost 5,229 sats more than the first stateful signature at 4 sat/vB
