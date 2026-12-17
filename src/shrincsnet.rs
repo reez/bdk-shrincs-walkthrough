@@ -438,7 +438,7 @@ fn validate_lock(lock: &Lock) -> Result<(), String> {
 /// one without its previous output or locked to other keys, one that asks
 /// for another hash type than the leaf's, and a transaction that fails what a node checks before
 /// it runs a script ([`check_transaction`]).
-fn read_psbt(
+pub(crate) fn read_psbt(
     psbt: &[u8],
     script_pubkey: &Script,
     hash_type: TapSighashType,

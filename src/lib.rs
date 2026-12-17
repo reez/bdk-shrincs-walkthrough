@@ -22,6 +22,7 @@ pub mod shrincsnet;
 pub mod signer;
 pub mod today;
 pub mod wallet;
+pub mod waystone;
 pub mod with_bdk_tx;
 
 use bdk_wallet::bitcoin::{Amount, FeeRate, Psbt, ScriptBuf, Transaction, TxOut};
