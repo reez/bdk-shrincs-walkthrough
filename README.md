@@ -33,6 +33,13 @@ Before using a node, compare identical public keys, scripts, roots, sighashes,
 control blocks and signatures against its implementation. Existing SHRINCSnet
 and Hashcover examples continue to use their original rules.
 
+On the Swift branch, run
+`shrincsnet-signer/shrincsnet-signer-swift/build-xcframework.sh` to regenerate the local
+package. Use `WaystoneOfflineSigner` with a synthetic 32-byte seed. Call
+`newAddress(withBackup:)` in the same order on restore. Pass the size from
+`shrincsBudget(address:)` to `signOffline` for backup spends and nil for P-521.
+The result is an offline receipt, separate from the network signer's send flow.
+
 ### Walkthrough
 
 Needs Rust 1.85 or newer. The tests in [tests/flow.rs](tests/flow.rs) check the errors and signature

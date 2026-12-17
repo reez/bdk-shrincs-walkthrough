@@ -15,14 +15,20 @@
 //!
 //! `shrincsnet-signer-swift/build-xcframework.sh` builds the Swift package, in that folder.
 //!
-//! Every answer is `bdk_shrincs_walkthrough::shrincsnet`'s. What the crate adds is the hand-off:
+//! For the network signer, every answer is `bdk_shrincs_walkthrough::shrincsnet`'s. What the crate adds is the hand-off:
 //! the seed comes as bytes, the PSBT as base64 text, and a coin's keys are found by its address.
+//!
+//! The separate WaystoneOfflineSigner accepts synthetic inputs only in the offline experiment.
+//! Its output is a different type so it cannot enter the live wallet's send flow.
 //!
 //! Limits: the keys and the count of SHRINCS signatures live in memory. A signer that is made
 //! again from its seed, as an app is each time it starts, must be [`SigningPolicy::StatelessOnly`]:
 //! a [`SigningPolicy::Stateful`] one would start every count at zero and use a one-time key twice.
 //! The hybrid key is left out. And as in the walkthrough, nobody is shown what a PSBT pays before
 //! it is signed.
+
+mod waystone;
+pub use waystone::{OfflineSpend, WaystoneOfflineSigner};
 
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -75,7 +81,7 @@ pub enum SigningPolicy {
 /// An address of the signer's, and what a wallet needs to have BDK spend from it.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct SignerAddress {
-    /// A `tb1z…` address: a P2MR output with a P-521 leaf and a SHRINCS leaf.
+    /// A `tb1z…` address: a P2MR output with a P-521 leaf and an optional backup.
     pub address: String,
     /// The output script the address stands for, to hand BDK as the coin's previous output.
     pub script_pubkey: Vec<u8>,

@@ -478,3 +478,44 @@ fn standalone_hashcover_spends_either_tapscript_leaf() {
         }
     }
 }
+
+#[test]
+fn offline_waystone_size_is_checked_before_consuming_state() {
+    use bdk_wallet::bitcoin::{psbt, ScriptBuf};
+    use shrincsnet_signer::WaystoneOfflineSigner;
+    let signer = WaystoneOfflineSigner::new(SEED.to_vec(), SigningPolicy::Stateful).unwrap();
+    let single = signer.new_address(false).unwrap();
+    let source = signer.new_address(true).unwrap();
+    let change = signer.new_address(true).unwrap();
+    assert!(signer.shrincs_budget(single.address.clone()).is_err());
+    let restored = WaystoneOfflineSigner::new(SEED.to_vec(), SigningPolicy::StatelessOnly).unwrap();
+    assert_eq!(restored.new_address(false).unwrap(), single);
+    assert_eq!(restored.new_address(true).unwrap(), source);
+    assert_eq!(restored.shrincs_budget(source.address.clone()).unwrap().signature_bytes, 5777);
+    let budget = signer.shrincs_budget(source.address.clone()).unwrap();
+    assert_eq!(budget.signature_bytes, 548);
+    let mut wallet = Wallet::create(EXTERNAL, INTERNAL).network(Network::Signet).create_wallet_no_persist().unwrap();
+    let pay = wallet.peek_address(KeychainKind::External, 0).script_pubkey();
+    let coin = TxOut { value: COIN, script_pubkey: ScriptBuf::from_bytes(source.script_pubkey) };
+    let mut builder = wallet.build_tx();
+    builder
+        .add_foreign_utxo(
+            OutPoint::new(Txid::from_byte_array([42; 32]), 0),
+            psbt::Input { witness_utxo: Some(coin), ..Default::default() },
+            Weight::from_wu(budget.satisfaction_weight),
+        )
+        .unwrap()
+        .only_witness_utxo()
+        .manually_selected_only()
+        .add_recipient(pay, PAY)
+        .drain_to(ScriptBuf::from_bytes(change.script_pubkey))
+        .fee_rate(FeeRate::from_sat_per_vb(4).unwrap());
+    let plan = builder.finish().unwrap();
+    let text = plan.to_string();
+    assert!(signer.sign_offline(text.clone(), single.address, None).is_err());
+    assert!(signer.sign_offline(text.clone(), source.address.clone(), Some(5777)).is_err());
+    assert_eq!(signer.shrincs_budget(source.address.clone()).unwrap(), budget);
+    let spent = signer.sign_offline(text, source.address.clone(), Some(548)).unwrap();
+    assert_eq!(spent.fee, 1140);
+    assert_eq!(signer.shrincs_budget(source.address).unwrap().signature_bytes, 564);
+}
