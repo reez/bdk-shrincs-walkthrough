@@ -14,6 +14,27 @@ cargo run
 cargo test --workspace
 ```
 
+### Offline Waystone experiment
+
+Run `cargo test --locked --test waystone` for one P-521 leaf, an optional separate
+SHRINCS backup, state loss, and a replacement after state loss. These tests use
+synthetic coins. **Never fund these scripts**. An unknown leaf can be anyone-can-spend.
+
+[Waystone](https://delvingbitcoin.org/t/waystone-bitcoin-cryptography-upgrade-proposal/3789)
+describes a common leaf type, prefixed keys and 131-byte P-521 signatures.
+[src/waystone.rs](src/waystone.rs) makes local assumptions for the remaining details.
+It uses leaf version `0xc6`, prefixes `01` and `02`, default sighash, key version zero
+and empty SHRINCS context. The existing P-521 signer supplies both 66-byte
+values. Their high bits share the first byte of the compact signature.
+Key derivation uses a separate test domain. Replay the same optional-backup choices
+in order with stateless signing after recovery.
+
+Before using a node, compare identical public keys, scripts, roots, sighashes,
+control blocks and signatures against its implementation. Existing SHRINCSnet
+and Hashcover examples continue to use their original rules.
+
+### Walkthrough
+
 Needs Rust 1.85 or newer. The tests in [tests/flow.rs](tests/flow.rs) check the errors and signature
 sizes that `cargo run` prints.
 
