@@ -29,6 +29,27 @@ values. Their high bits share the first byte of the compact signature.
 Key derivation uses a separate test domain. Replay the same optional-backup choices
 in order with stateless signing after recovery.
 
+**Mixed addresses and recovery.** The [four-address test](tests/waystone.rs)
+compares all 16 backup patterns with all 16 guesses at restore time. Today the
+signer advances its SHRINCS index only for addresses with a backup. If addresses
+1, 2 and 4 had backups and recovery skips the first one, only address 3 matches.
+The test also models reserving a backup index for every address. With that rule
+at both creation and restore, the same mistake affects only address 1.
+
+Trying both scripts at each index covers all four addresses in the indexed model
+(8 candidates). For existing addresses the test tries every possible earlier
+backup count as well (14 candidates). These are script comparisons with a known
+range, not a chain scan or a way to recover one-time signing counters. The
+experiment leaves the signer's derivation unchanged.
+
+**Independent regtest example.** Run `cargo test --locked --test waystone_vectors`
+to reproduce [bruce-104's public P-U31 example](https://github.com/bruce-104/waystone-regtest-replay/tree/168669eeccdba68bc322b188562a5ff9438253a3).
+The test checks the stateless transaction and the selected and final PSBTv2
+hashes. It uses the example's derivation, leaf version `0xc2`, P-521 prefix
+`02`, SHRINCS prefix `01`, key version 1, `Waystone` context and explicit default
+sighash byte. Only the public P-521 key is needed. This checks a single
+synthetic backup spend offline and leaves the local rules above unchanged.
+
 Before using a node, compare identical public keys, scripts, roots, sighashes,
 control blocks and signatures against its implementation. Existing SHRINCSnet
 and Hashcover examples continue to use their original rules.

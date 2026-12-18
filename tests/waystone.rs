@@ -155,3 +155,66 @@ fn offline_replacement_after_state_loss() {
         assert_eq!(fee.to_sat(), if refresh { 15923 } else { 2863 });
     }
 }
+
+#[test]
+fn address_index_keeps_a_wrong_backup_choice_local() {
+    // Model a backup key slot for every address. The two signers let the test inspect
+    // both possible scripts at index i without changing the existing derivation scheme.
+    let seed = [42; 32];
+    let candidates = |policy| {
+        let mut everyday = OfflineSigner::new(seed, policy);
+        let mut backed = OfflineSigner::new(seed, policy);
+        std::array::from_fn::<_, 4, _>(|_| {
+            [everyday.new_lock(false).script_pubkey(), backed.new_lock(true).script_pubkey()]
+        })
+    };
+    let issued = candidates(Policy::Stateful);
+    let restored = candidates(Policy::StatelessOnly);
+    let scripts = |choices: [bool; 4], policy| {
+        let mut signer = OfflineSigner::new(seed, policy);
+        choices.map(|backup| signer.new_lock(backup).script_pubkey())
+    };
+
+    // Current scheme: skipping the first backup shifts the second and fourth keys.
+    let original = [true, true, false, true];
+    let guess = [false, true, false, true];
+    let current = scripts(original, Policy::Stateful);
+    let wrong = scripts(guess, Policy::StatelessOnly);
+    let positions = [0, 1, 2, 3];
+    assert_eq!(positions.map(|i| current[i] == wrong[i]), [false, false, true, false]);
+    assert_eq!(
+        positions.map(|i| issued[i][original[i] as usize] == restored[i][guess[i] as usize]),
+        [false, true, true, true]
+    );
+    // Switching schemes cannot recover a legacy backup after a skipped slot.
+    assert!(!restored[3].contains(&current[3]));
+
+    // For an existing wallet with unknown choices, backup index j at address i can
+    // be anywhere in 0..=i. Skipping k slots first yields j = i - k for all i >= k.
+    let mut legacy_candidates = positions.map(|i| vec![restored[i][0].clone(), restored[i][1].clone()]);
+    for skipped in 1..4 {
+        let row = scripts(positions.map(|i| i >= skipped), Policy::StatelessOnly);
+        for i in skipped..4 {
+            legacy_candidates[i].push(row[i].clone());
+        }
+    }
+    assert_eq!(legacy_candidates.each_ref().map(Vec::len), [2, 3, 4, 5]);
+
+    // Cover every four-address policy and every guess about it.
+    let policies = std::array::from_fn::<_, 16, _>(|mask| positions.map(|i| mask & (1 << i) != 0));
+    let guesses = policies.map(|choices| (choices, scripts(choices, Policy::StatelessOnly)));
+    for actual in policies {
+        let existing = scripts(actual, Policy::Stateful);
+        for i in positions {
+            assert!(legacy_candidates[i].contains(&existing[i]));
+            let target = &issued[i][actual[i] as usize];
+            assert!(restored[i].contains(target));
+            let previous = |choices: &[bool; 4]| choices[..i].iter().filter(|&&backup| backup).count();
+            for (assumed, recovered) in &guesses {
+                let same_key = !actual[i] || previous(&actual) == previous(assumed);
+                assert_eq!(existing[i] == recovered[i], actual[i] == assumed[i] && same_key);
+                assert_eq!(target == &restored[i][assumed[i] as usize], actual[i] == assumed[i]);
+            }
+        }
+    }
+}
