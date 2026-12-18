@@ -7,9 +7,14 @@ publish = false
 license = "MIT OR Apache-2.0"
 description = "DEMOWARE Schnorr signatures over P-521, as shrincsnet's prototype node checks them. NOT constant-time, NOT audited, NEVER for real funds."
 
+[features]
+tables = ["dep:p521-tables"]
+
 [dependencies]
 # The curve arithmetic. The Schnorr scheme on top of it is this crate's.
 p521 = { version = "0.13.3", default-features = false, features = ["arithmetic"] }
+# Only the fixed-base multiplications change in the table benchmark.
+p521-tables = { package = "p521", version = "=0.14.1", optional = true, default-features = false, features = ["arithmetic", "precomputed-tables", "std"] }
 sha2 = "0.10"
 
 [dev-dependencies]

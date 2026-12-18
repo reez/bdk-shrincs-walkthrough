@@ -23,8 +23,8 @@ use shrincs::{shrincs_keygen, shrincs_sign, signature_size, TreeStructure};
 
 use crate::CONTEXT;
 
-/// 32 one-time signatures per key (an unbalanced tree of depth 31), as in Foundation's demo.
-const TREE: [u8; 2] = [0, 31];
+#[cfg(feature = "benchmarks")]
+pub mod benchmarks;
 
 /// How the signer signs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,8 +76,15 @@ pub struct Signer {
 }
 
 impl Signer {
+    /// Foundation's demo uses 32 one-time keys per unbalanced tree.
     pub fn new(seed: [u8; 32], policy: Policy) -> Self {
-        let tree = TreeStructure::from_bytes(TREE).expect("valid tree");
+        Self::new_with_depth(seed, policy, 31)
+    }
+
+    /// Selects the unbalanced tree depth before deriving any keys. Restore with the same depth
+    /// to reproduce the same public keys. Use StatelessOnly when counters have been lost.
+    pub fn new_with_depth(seed: [u8; 32], policy: Policy, depth: u8) -> Self {
+        let tree = TreeStructure::unbalanced(depth);
         Signer { seed, policy, tree, context: CONTEXT, keys: Vec::new(), p521_keys: Vec::new(), secp_keys: Vec::new() }
     }
 
@@ -101,11 +108,15 @@ impl Signer {
     }
 
     fn make_key(&mut self, context: Option<&'static [u8]>) -> [u8; 48] {
-        let n = (self.keys.len() as u32).to_le_bytes();
+        self.make_key_at(context, self.keys.len() as u32)
+    }
+
+    fn make_key_at(&mut self, context: Option<&'static [u8]>, index: u32) -> [u8; 48] {
+        let n = index.to_le_bytes();
         let mut key_seed = [0u8; 48];
         key_seed[..32].copy_from_slice(&sha256(&[&self.seed, &n, &[0]]));
         key_seed[32..].copy_from_slice(&sha256(&[&self.seed, &n, &[1]])[..16]);
-        let (secret, public) = shrincs_keygen(&key_seed, TREE).expect("valid tree");
+        let (secret, public) = shrincs_keygen(&key_seed, self.tree.to_bytes()).expect("valid tree");
         let next_one_time_key = (self.policy == Policy::Stateful).then_some(0);
         self.keys.push(Key { secret, public, context, next_one_time_key, signed: BTreeMap::new() });
         public
@@ -188,7 +199,11 @@ impl Signer {
     /// Makes the next P-521 key and returns its 66-byte public key. How key number `n` follows
     /// from the seed is made up here, as it is in [`Signer::new_key`].
     pub fn new_p521_key(&mut self) -> [u8; 66] {
-        let n = (self.p521_keys.len() as u32).to_le_bytes();
+        self.make_p521_key_at(self.p521_keys.len() as u32)
+    }
+
+    fn make_p521_key_at(&mut self, index: u32) -> [u8; 66] {
+        let n = index.to_le_bytes();
         // The byte 2 keeps this hash apart from the two a SHRINCS key is made from (0 and 1).
         let secret = P521SecretKey::from_seed(&sha256(&[&self.seed, &n, &[2]]));
         let public = secret.public_key();

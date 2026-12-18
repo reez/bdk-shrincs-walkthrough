@@ -425,6 +425,49 @@ fn bdk_sets_the_fee_for_the_weight_the_spend_has() {
     }
 }
 
+#[test]
+fn a_60k_payment_with_hybrid_change() {
+    let rate = FeeRate::from_sat_per_vb(4).unwrap();
+    for (through, restored, expected) in [(P521, false, 836), (Shrincs, false, 1141), (Shrincs, true, 6370)] {
+        let mut w = world_of(true);
+        w.change = Lock::for_hybrid_keys(&w.change.p521_key, w.signer.new_secp256k1_key(), &w.change.shrincs_key);
+        if restored {
+            w.signer.restore_from_seed();
+        }
+        let (tx, fee) = w.spend_at(through, PAY, rate).unwrap();
+        assert_eq!(fee.to_sat(), expected);
+        assert_eq!(check_spend(&tx, &w.prevouts()), Ok(fee));
+        assert_eq!(tx.output.len(), 2);
+        assert_eq!(tx.output[0].value, PAY);
+        assert_eq!(tx.output[1].script_pubkey, w.change.script_pubkey);
+    }
+}
+
+#[test]
+fn a_60k_payment_with_only_5k_available_for_fees() {
+    let rate = FeeRate::from_sat_per_vb(4).unwrap();
+    for (through, restored, expected) in
+        [(P521, false, Some(739)), (P521, true, Some(739)), (Shrincs, false, Some(1141)), (Shrincs, true, None)]
+    {
+        let mut w = world_with(Signer::new([0x65; 32], Policy::Stateful).with_context(CONTEXT));
+        w.coin.txout.value = Amount::from_sat(65_000);
+        if restored {
+            w.signer.restore_from_seed();
+        }
+        let attempt = w.spend_at(through, PAY, rate);
+        if let Some(expected) = expected {
+            let (tx, fee) = attempt.unwrap();
+            assert_eq!(fee.to_sat(), expected);
+            assert_eq!(check_spend(&tx, &w.prevouts()), Ok(fee));
+            assert_eq!(tx.output[0].value, PAY);
+            assert_eq!(tx.output[1].value.to_sat(), 5000 - expected);
+        } else {
+            let error = attempt.unwrap_err();
+            assert!(error.contains("Insufficient funds"), "{error}");
+        }
+    }
+}
+
 /// The weight BDK is given for the P-521 leaf is a number the wallet knows before any signer is
 /// there, and it is the weight of the witness the spend ends up with. The SHRINCS leaf's depends on
 /// a size only the signer has.

@@ -76,6 +76,27 @@ fn x_of(point: &AffinePoint) -> [u8; KEY_BYTES] {
     point.x().as_slice().try_into().expect("66 bytes")
 }
 
+// The phone experiment only changes multiplication by the generator. Keep the same scalar
+// encoding, nonce reduction, challenge, final arithmetic and independent verifier in both builds.
+#[cfg(feature = "tables")]
+fn generator_point(scalar: Scalar) -> ([u8; KEY_BYTES], bool) {
+    use p521_tables::elliptic_curve::{ff::PrimeField as _, group::Group as _, point::AffineCoordinates as _};
+
+    let mut repr = p521_tables::FieldBytes::default();
+    repr.copy_from_slice(scalar.to_repr().as_slice());
+    let scalar = p521_tables::Scalar::from_repr(repr).expect("same P-521 order");
+    let point = p521_tables::ProjectivePoint::mul_by_generator(&scalar).to_affine();
+    let mut x = [0; KEY_BYTES];
+    x.copy_from_slice(&point.x());
+    (x, bool::from(point.y_is_odd()))
+}
+
+#[cfg(not(feature = "tables"))]
+fn generator_point(scalar: Scalar) -> ([u8; KEY_BYTES], bool) {
+    let point = (ProjectivePoint::GENERATOR * scalar).to_affine();
+    (x_of(&point), bool::from(point.y_is_odd()))
+}
+
 /// Whether `signature` is a valid signature of `message` under `public_key`. Never panics: a key
 /// or signature of the wrong size is not valid.
 pub fn verify(public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
@@ -124,15 +145,34 @@ impl SecretKey {
 
     /// The x-only public key.
     pub fn public_key(&self) -> [u8; KEY_BYTES] {
-        x_of(&(ProjectivePoint::GENERATOR * self.0).to_affine())
+        generator_point(self.0).0
     }
 
     /// Signs `message`, which may be of any length. The nonce is a hash of the secret key, `aux`,
     /// the public key and the message, so the same inputs always give the same signature.
     pub fn sign(&self, message: &[u8], aux: &[u8; 32]) -> [u8; SIGNATURE_BYTES] {
-        let key_point = (ProjectivePoint::GENERATOR * self.0).to_affine();
-        let d = if bool::from(key_point.y_is_odd()) { -self.0 } else { self.0 };
-        let public_key = x_of(&key_point);
+        self.prepare().sign(message, aux)
+    }
+
+    /// Precompute the public point once for repeated signatures with this key.
+    pub fn prepare(&self) -> PreparedKey<'_> {
+        let (public_key, odd) = generator_point(self.0);
+        PreparedKey { secret: self, public_key, odd }
+    }
+}
+
+/// A signing key paired with its own public point. Each signature still computes a fresh nonce.
+pub struct PreparedKey<'a> {
+    secret: &'a SecretKey,
+    public_key: [u8; KEY_BYTES],
+    odd: bool,
+}
+
+impl PreparedKey<'_> {
+    /// Same signature as SecretKey::sign, with public key generation outside the signing timer.
+    pub fn sign(&self, message: &[u8], aux: &[u8; 32]) -> [u8; SIGNATURE_BYTES] {
+        let d = if self.odd { -self.secret.0 } else { self.secret.0 };
+        let public_key = self.public_key;
 
         // The nonce comes from 1024 bits of hash output, so that it has next to no bias after it
         // is reduced modulo the 521-bit order.
@@ -143,9 +183,8 @@ impl SecretKey {
         }
         let k = scalar(&bytes(reduce(&wide, NistP521::ORDER))).expect("below the order");
         assert!(!bool::from(k.is_zero()), "the nonce is zero");
-        let nonce_point = (ProjectivePoint::GENERATOR * k).to_affine();
-        let k = if bool::from(nonce_point.y_is_odd()) { -k } else { k };
-        let r = x_of(&nonce_point);
+        let (r, odd) = generator_point(k);
+        let k = if odd { -k } else { k };
 
         let e = scalar(&tagged_hash("P521Schnorr/challenge", &[&r, &public_key, message])).expect("below 2^512");
         let mut signature = [0u8; SIGNATURE_BYTES];

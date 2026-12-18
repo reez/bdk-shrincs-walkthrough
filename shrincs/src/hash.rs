@@ -9,7 +9,10 @@
 //!
 //! NOT constant-time, and secret inputs are copied freely. Demoware only.
 
+#[cfg(not(feature = "sha2-011"))]
 use sha2::{Digest, Sha256};
+#[cfg(feature = "sha2-011")]
+use sha2_new::{Digest, Sha256};
 
 use crate::address::*;
 use crate::params::*;

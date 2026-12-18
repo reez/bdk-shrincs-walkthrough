@@ -14,6 +14,20 @@ cargo run
 cargo test --workspace
 ```
 
+### Reproduce the phone benchmarks
+
+[Benchmark instructions and measured medians](BENCHMARKS.md) cover prepared-key signing,
+SHRINCS depth 31 and 255, both SHA-256 builds, address generation and the offline fee tests.
+For a quick run on your machine with current stable Rust:
+
+```bash
+cargo run --release --locked --features benchmarks,sha2-011 --example benchmarks -- 255
+```
+
+The walkthrough keeps depth 31 by default. Use `Signer::new_with_depth(seed, policy, 255)`
+for 256 one-time keys. Record the depth alongside the wallet setup. Changing it changes
+the SHRINCS public key and any address that includes it, even with the same seed.
+
 ### Offline Waystone experiment
 
 Run `cargo test --locked --test waystone` for one P-521 leaf, an optional separate

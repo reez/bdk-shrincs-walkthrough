@@ -35,6 +35,12 @@ jobs:
           rustflags: "-D warnings"
       - name: Test
         run: cargo test --workspace --locked
+      - name: Check phone fixtures with both SHA-256 builds
+        if: matrix.rust == 'stable'
+        run: |
+          cargo test --locked --features benchmarks --lib phone_fixtures_match
+          cargo test --locked --workspace --all-features
+          cargo check --locked --features benchmarks --example benchmarks
       - name: Run the walkthrough
         run: cargo run --locked
       - name: Run the bdk_tx example

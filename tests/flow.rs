@@ -2064,3 +2064,28 @@ fn any_request_is_refused_at_no_cost_or_signed_into_a_valid_spend() {
         }
     }
 }
+
+#[test]
+fn restore_with_the_same_tree_depth_reproduces_the_backup_key() {
+    let seed = [42; 32];
+    let demo = Signer::new(seed, Policy::Stateful).new_key();
+    for depth in [31, 255] {
+        let mut signer = Signer::new_with_depth(seed, Policy::Stateful, depth);
+        let key = signer.new_key();
+        assert_eq!(key == demo, depth == 31);
+        assert_eq!(signer.one_time_keys_left(&key), u128::from(depth) + 1);
+        assert_eq!(signer.next_signature_size(&key), Ok(548));
+        let first = signer.sign(&key, [1; 32], 548).unwrap();
+        assert_eq!(first.len(), 548);
+        assert!(shrincs::shrincs_verify(&[1; 32], &first, b"bitcoin-tx", &key));
+        assert_eq!(signer.one_time_keys_left(&key), u128::from(depth));
+
+        let mut restored = Signer::new_with_depth(seed, Policy::StatelessOnly, depth);
+        assert_eq!(restored.new_key(), key);
+        assert_eq!(restored.one_time_keys_left(&key), 0);
+        assert_eq!(restored.next_signature_size(&key), Ok(5777));
+        let stateless = restored.sign(&key, [2; 32], 5777).unwrap();
+        assert_eq!(stateless.len(), 5777);
+        assert!(shrincs::shrincs_verify(&[2; 32], &stateless, b"bitcoin-tx", &key));
+    }
+}
