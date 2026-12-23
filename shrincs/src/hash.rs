@@ -9,6 +9,9 @@
 //!
 //! NOT constant-time, and secret inputs are copied freely. Demoware only.
 
+// The benchmark swaps in 0.11, but Cargo features cannot turn off the baseline dependency.
+#[cfg(feature = "sha2-011")]
+use sha2 as _;
 #[cfg(not(feature = "sha2-011"))]
 use sha2::{Digest, Sha256};
 #[cfg(feature = "sha2-011")]
