@@ -148,8 +148,14 @@ separately.
 
 ```bash
 cargo test --locked --test hashstone -- --nocapture
+cargo test --locked --features benchmarks,sha2-011 --test hashstone --test hashstone_vectors
 cargo run --release --locked --features benchmarks,sha2-011 --example benchmarks -- --hashstone
 ```
+
+The `benchmarks` feature enables RustCrypto's precomputed P-521 generator
+tables for Hashstone verification as well as signing. Both the signer's
+self-check and the final input check use the [packed66 verifier](p521-schnorr/src/packed66.rs).
+The default build and the original SHRINCSnet verifier are unchanged.
 
 ### Wallet fees
 
@@ -187,12 +193,21 @@ The benchmark uses `packed66`, SHAKE256 and precomputed P-521 tables. It runs
 Each pair signs the same message with BIP340 and Hashstone P-521. Key preparation
 and signature verification are outside the timer.
 
-| Host | BIP340 median (ms) | Hashstone P-521 median (ms) | Difference (ms) |
-| --- | ---: | ---: | ---: |
-| Apple M3 Pro, macOS 27.3, Rust 1.96.0 | 0.012625 | 0.129875 | 0.117250 |
+The next two tables show one Mac run and two runs per phone for each build,
+all with Rust 1.96.0. Times are run medians in milliseconds. The last column
+below subtracts the BIP340 median from the P-521 median for each run.
 
-The iPhone medians above describe the earlier implementation. There are no
-Hashstone phone measurements in this table yet.
+| Host | Verifier | BIP340 | Hashstone P-521 | Difference |
+| --- | --- | ---: | ---: | ---: |
+| Apple M3 Pro, macOS 27.3 | Original | 0.012625 | 0.129875 | 0.117250 |
+| Apple M3 Pro, macOS 27.3 | Tables | 0.012416 | 0.113708 | 0.101292 |
+| iPhone 11 Pro Max, iOS 27.4 | Original | 0.020667 / 0.020625 | 0.167917 / 0.167750 | 0.147250 / 0.147125 |
+| iPhone 11 Pro Max, iOS 27.4 | Tables | 0.020667 / 0.020625 | 0.167959 / 0.167792 | 0.147292 / 0.147167 |
+| iPhone Air, iOS 27.3 | Original | 0.008666 / 0.008625 | 0.079083 / 0.079000 | 0.070417 / 0.070375 |
+| iPhone Air, iOS 27.3 | Tables | 0.008625 / 0.008625 | 0.079083 / 0.079041 | 0.070458 / 0.070416 |
+
+The verifier runs after this timer stops. Variations in signing alone cannot
+be attributed to the verification change.
 
 ### Offline signer time per payment
 
@@ -201,12 +216,47 @@ for the 100,000 sat example. It reuses the input and change keys, varies the
 outpoint per pair and alternates signing order. After 100 warmup pairs it reports
 the median of 500 samples per design.
 
-| Host | Standalone secp256k1 (ms) | P-521 with SHRINCS backup (ms) |
-| --- | ---: | ---: |
-| Apple M3 Pro, macOS 27.3, Rust 1.96.0 | 0.070834 | 1.948020 |
+| Host | Verifier | Standalone secp256k1 (ms) | P-521 with SHRINCS backup (ms) |
+| --- | --- | ---: | ---: |
+| Apple M3 Pro | Original | 0.070834 | 1.948020 |
+| Apple M3 Pro | Tables | 0.069959 | 1.341708 |
+| iPhone 11 Pro Max | Original | 0.116479 / 0.113292 | 2.802125 / 2.799958 |
+| iPhone 11 Pro Max | Tables | 0.115958 / 0.123667 | 1.970167 / 1.971625 |
+| iPhone Air | Original | 0.051333 / 0.050770 | 1.269792 / 1.270896 |
+| iPhone Air | Tables | 0.052792 / 0.050125 | 0.908583 / 0.905833 |
 
 The timer includes PSBT parsing, sighash calculation, signing, witness assembly
 and checking the final spend. P-521 also prepares the public point and verifies
 its own signature before the final spend check. The SHRINCS key stays unused.
 Key generation, BDK transaction construction and PSBT serialization happen
 outside the timer. These are local wallet costs, with no network or device I/O.
+
+### Effect of P-521 verification tables on iPhone
+
+The offline signer took **29.6% less time on the 11 Pro Max** and
+**28.6% less on the Air**. Both signature checks stayed enabled. The
+signed transaction still weighed 739 WU and paid 739 sats at 4 sat/vB.
+
+| Device | Operation | Original (ms) | Tables (ms) | Time saved |
+| --- | --- | ---: | ---: | ---: |
+| iPhone 11 Pro Max | Verify only | 1.240 | 0.823 | 33.6% |
+| iPhone 11 Pro Max | Sign with self-check | 1.406 | 0.990 | 29.6% |
+| iPhone 11 Pro Max | PSBT to checked transaction | 2.801 | 1.971 | 29.6% |
+| iPhone Air | Verify only | 0.560 | 0.375 | 32.9% |
+| iPhone Air | Sign with self-check | 0.643 | 0.455 | 29.3% |
+| iPhone Air | PSBT to checked transaction | 1.270 | 0.907 | 28.6% |
+
+On December 23, 2026, a separate iOS harness compared the
+[original wallet](https://github.com/reez/bdk-shrincs-walkthrough/tree/8e34f7b6f4471bbd3eb1fcf584b62f856fad2464)
+with the table implementation before integration. Both release builds used
+`benchmarks,sha2-011`. At each phase boundary the app was in the foreground
+and each phone reported nominal thermal state with Low Power Mode off.
+
+* **Verify only and sign with self-check** were timed directly in the harness.
+  Both implementations ran on identical inputs in alternating order, reversed
+  on the next run. Each phone contributed four runs of 100 warmups and 500
+  measured pairs. The table reports pooled medians over the 2,000 measured
+  pairs per phone. Every signature matched byte for byte.
+* **PSBT to checked transaction** uses the mean of the two run medians per
+  build above. The original wallet ran first on both phones, so run order
+  could affect this comparison. Percentages use unrounded times.

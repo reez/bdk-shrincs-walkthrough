@@ -79,8 +79,8 @@ fn x_of(point: &AffinePoint) -> [u8; KEY_BYTES] {
     point.x().as_slice().try_into().expect("66 bytes")
 }
 
-// The phone experiment only changes multiplication by the generator. Keep the same scalar
-// encoding, nonce reduction, challenge, final arithmetic and independent verifier in both builds.
+// Only generator multiplication uses the newer library. The original SHRINCSnet verifier
+// stays independent, while Hashstone also uses the tables for verification.
 #[cfg(feature = "tables")]
 fn generator_point(scalar: Scalar) -> ([u8; KEY_BYTES], bool) {
     use p521_tables::elliptic_curve::{ff::PrimeField as _, group::Group as _, point::AffineCoordinates as _};

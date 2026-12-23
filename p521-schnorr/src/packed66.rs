@@ -44,6 +44,16 @@ fn decode(point: &[u8]) -> Option<AffinePoint> {
     AffinePoint::decompress(FieldBytes::from_slice(&x), odd).into()
 }
 
+#[cfg(feature = "tables")]
+fn verification_point(s: Scalar) -> Option<ProjectivePoint> {
+    // The identity has no packed66 encoding. For other points, carry both x and parity
+    // from the table library back to the verifier's point type.
+    if bool::from(s.is_zero()) {
+        return Some(ProjectivePoint::IDENTITY);
+    }
+    decode(&encode(generator_point(s))).map(ProjectivePoint::from)
+}
+
 /// Verify the draft's 132-byte signature over an arbitrary message.
 pub fn verify(public: &[u8], message: &[u8], signature: &[u8]) -> bool {
     if signature.len() != SIGNATURE_BYTES {
@@ -54,7 +64,13 @@ pub fn verify(public: &[u8], message: &[u8], signature: &[u8]) -> bool {
         return false;
     };
     let e = hash_to_scalar(b"schnorr/challenge", &[r, public, message]);
-    ProjectivePoint::GENERATOR * s == ProjectivePoint::from(nonce) + ProjectivePoint::from(key) * e
+    #[cfg(not(feature = "tables"))]
+    let lhs = ProjectivePoint::GENERATOR * s;
+    #[cfg(feature = "tables")]
+    let Some(lhs) = verification_point(s) else {
+        return false;
+    };
+    lhs == ProjectivePoint::from(nonce) + ProjectivePoint::from(key) * e
 }
 
 impl PreparedKey<'_> {
@@ -95,5 +111,13 @@ impl PreparedKey<'_> {
         let elapsed = start.elapsed();
         assert!(verify(&self.packed_public_key(), message, &signature));
         elapsed
+    }
+}
+
+#[cfg(all(test, feature = "tables"))]
+#[test]
+fn verification_point_matches_original_for_identity_and_both_parities() {
+    for s in [Scalar::ZERO, Scalar::ONE, -Scalar::ONE] {
+        assert_eq!(verification_point(s), Some(ProjectivePoint::GENERATOR * s));
     }
 }
