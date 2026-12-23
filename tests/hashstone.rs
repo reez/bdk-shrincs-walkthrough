@@ -155,6 +155,49 @@ fn payment_before_and_after_recovery() {
 }
 
 #[test]
+fn signer_accepts_both_p2mr_change_policies() {
+    use bdk_wallet::bitcoin::WitnessVersion;
+
+    let seed = [37; 32];
+    let mut signer = OfflineSigner::new(seed, Policy::Stateful, 31);
+    let lock = signer.new_lock();
+    let expected_change = signer.new_lock().script_pubkey();
+    let path = Path::Shrincs;
+
+    // Two versions of the same payment differ only in the change script.
+    let mut wallet = OfflineSigner::new(seed, Policy::StatelessOnly, 31);
+    let coin = TxOut { value: Amount::from_sat(100_000), script_pubkey: wallet.new_lock().script_pubkey() };
+    let payment = TxOut {
+        value: Amount::from_sat(60_000),
+        script_pubkey: ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([4; 20])),
+    };
+    let backed = wallet.new_lock().script_pubkey();
+    let standalone = wallet.new_secp_lock().script_pubkey();
+    for (change, keeps_policy) in [(backed, true), (standalone, false)] {
+        let tx = Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::new(Txid::from_byte_array([7; 32]), 0),
+                ..Default::default()
+            }],
+            output: vec![payment.clone(), TxOut { value: Amount::from_sat(38_000), script_pubkey: change }],
+        };
+        let mut plan = psbt::Psbt::from_unsigned_tx(tx).unwrap();
+        plan.inputs[0].witness_utxo = Some(coin.clone());
+
+        let bytes = signer.budget(&lock, path).unwrap().bytes;
+        let (signed, _) = signer.sign(&lock, path, &plan.serialize(), bytes).unwrap();
+        check_input(&signed, 0, std::slice::from_ref(&coin)).unwrap();
+        assert_eq!(signed.output, plan.unsigned_tx.output);
+        let change = &signed.output[1].script_pubkey;
+        assert_eq!(change.witness_version(), Some(WitnessVersion::V2));
+        assert_eq!(change.len(), 34);
+        assert_eq!(*change == expected_change, keeps_policy);
+    }
+}
+
+#[test]
 fn replacement_after_state_loss() {
     for (sats, seed) in [(20_000, 44), (60_000, 45)] {
         let master = Xpriv::new_master(Network::Signet, &[1; 32]).unwrap();

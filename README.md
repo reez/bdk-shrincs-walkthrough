@@ -56,6 +56,11 @@ address order. With a SHRINCS backup, keep the original tree depth and use
 stateless signing after losing counters.
 See [fees and signing times](BENCHMARKS.md#hashstone).
 
+One [test](tests/hashstone.rs) illustrates [D++’s wallet policy proposal](https://delvingbitcoin.org/t/waystone-bitcoin-cryptography-upgrade-proposal/3789/157).
+The offline signer signs and verifies two versions of the same payment. Both send
+change to P2MR, but only one keeps the P-521 and SHRINCS spending paths. The
+signer also accepts standalone secp256k1 change without checking wallet policy.
+
 The remaining experiments keep their original rules. `cargo run` still follows
 the earlier flagged-key draft. The SHRINCSnet example is the only one that broadcasts.
 
