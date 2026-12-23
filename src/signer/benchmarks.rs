@@ -67,10 +67,77 @@ fn everyday_signing(hashstone: bool) {
     println!("P-521 minus BIP340: {:.6} ms", table - base);
 }
 
-/// Prepared-key comparison with the same inputs and sample counts as the original run.
+/// Compare prepared keys first, then measure the offline signer's work on a BDK payment.
 pub fn hashstone_signing() {
     println!("Hashstone packed66, SHAKE256, P-521 tables");
     everyday_signing(true);
+    hashstone_payments();
+}
+
+fn hashstone_payments() {
+    use crate::hashstone::{OfflineSigner, Path};
+    use bdk_wallet::bitcoin::{bip32::Xpriv, psbt, Amount, FeeRate, OutPoint, TxOut, Txid, WPubkeyHash};
+    use bdk_wallet::{template::Bip84, KeychainKind, TxOrdering, Wallet};
+
+    let master = Xpriv::new_master(Network::Signet, &[1; 32]).unwrap();
+    let mut host = Wallet::create_single(Bip84(master, KeychainKind::External))
+        .network(Network::Signet)
+        .create_wallet_no_persist()
+        .unwrap();
+    let mut signer = OfflineSigner::new([23; 32], Policy::StatelessOnly, 31);
+    let single = signer.new_secp_lock();
+    let single_change = signer.new_secp_lock();
+    let pair = signer.new_lock();
+    let pair_change = signer.new_lock();
+    let secp = single.budget();
+    let p521 = signer.budget(&pair, Path::P521).unwrap();
+    let pay = ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([4; 20]));
+    let mut standalone = Vec::new();
+    let mut everyday = Vec::new();
+    for n in 1..=600 {
+        // Change the outpoint for each pair and alternate the signing order.
+        for use_secp in [n % 2 == 0, n % 2 != 0] {
+            let (name, input, change, budget, samples) = if use_secp {
+                ("Standalone secp256k1", single.script_pubkey(), single_change.script_pubkey(), &secp, &mut standalone)
+            } else {
+                ("P-521 with SHRINCS backup", pair.script_pubkey(), pair_change.script_pubkey(), &p521, &mut everyday)
+            };
+            let coin = TxOut { value: Amount::from_sat(100_000), script_pubkey: input };
+            let mut builder = host.build_tx();
+            builder
+                .add_foreign_utxo(
+                    OutPoint::new(Txid::from_byte_array([7; 32]), n),
+                    psbt::Input { witness_utxo: Some(coin), ..Default::default() },
+                    budget.weight,
+                )
+                .unwrap()
+                .only_witness_utxo()
+                .manually_selected_only()
+                .ordering(TxOrdering::Untouched)
+                .add_recipient(pay.clone(), Amount::from_sat(60_000))
+                .drain_to(change)
+                .fee_rate(FeeRate::from_sat_per_vb(4).unwrap());
+            let plan = builder.finish().unwrap();
+            let bytes = plan.serialize();
+            let (elapsed, signed) = if use_secp {
+                timed(|| signer.sign_secp256k1(&single, black_box(&bytes)))
+            } else {
+                timed(|| signer.sign(&pair, Path::P521, black_box(&bytes), budget.bytes))
+            };
+            let (tx, fee) = signed.unwrap();
+            assert_eq!(fee, plan.fee().unwrap());
+            assert_eq!(tx.weight().to_wu(), fee.to_sat());
+            assert_eq!(tx.compute_txid(), plan.unsigned_tx.compute_txid());
+            if n == 1 {
+                println!("{name}: {} WU, {} vB, {} sat", tx.weight().to_wu(), tx.vsize(), fee.to_sat());
+            }
+            if n > 100 {
+                samples.push(elapsed);
+            }
+        }
+    }
+    median_ms("Standalone secp256k1 PSBT to checked transaction", standalone);
+    median_ms("P-521 PSBT to checked transaction", everyday);
 }
 
 /// Entry point for the standalone iOS signing comparison.

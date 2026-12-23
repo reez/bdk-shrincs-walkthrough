@@ -27,12 +27,15 @@ cargo test --locked --test hashstone -- --nocapture
 cargo run --release --locked --features benchmarks,sha2-011 --example benchmarks -- --hashstone
 ```
 
-[The experiment](src/hashstone.rs) spends synthetic P2MR coins with two separate
-`0xc2` leaves. Each script pushes a bare key followed by `OP_CHECKSIG`. Key length
-selects the scheme. The signer uses default sighash with no trailing byte.
+[The experiment](src/hashstone.rs) compares two synthetic signet
+[P2MR](https://github.com/bitcoin/bips/blob/master/bip-0360.mediawiki) outputs.
+One has a single secp256k1 leaf. The other has separate P-521 and SHRINCS leaves.
+Each `0xc2` script pushes a bare key followed by `OP_CHECKSIG`. Key length selects
+the scheme. The signer uses default sighash with no trailing byte.
 
 | Path | Key | Sighash key version | Signature |
 | --- | ---: | ---: | ---: |
+| Standalone secp256k1 (BIP340) | 32 bytes | `0x00` | 64 bytes |
 | P-521 | 66 bytes | `0x04` | 132 bytes |
 | Stateful SHRINCS | 48 bytes | `0x03` | 548 to 4,615 bytes |
 | Stateless SHRINCS | 48 bytes | `0x03` | 5,777 bytes |
@@ -48,8 +51,9 @@ the original eight-byte limit occurs at leaf depth 33.
 transaction cases, including the unknown key above. They check single-key spends
 in P2TR and P2MR. The verifier also accepts 32-byte BIP340 keys. It does not run
 arbitrary scripts or evaluate relay policy. [Wallet tests](tests/hashstone.rs) cover
-payments, seed recovery and fee bumps with released BDK. Restore with the same
-tree depth and address order. After losing counters use stateless signing.
+payments, seed recovery and fee bumps with released BDK. Restore in the same
+address order. With a SHRINCS backup, keep the original tree depth and use
+stateless signing after losing counters.
 See [fees and signing times](BENCHMARKS.md#hashstone).
 
 The remaining experiments keep their original rules. `cargo run` still follows

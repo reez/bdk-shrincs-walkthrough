@@ -1,5 +1,5 @@
 //! Offline Hashstone experiment at bitcoin-hashstone/bips 621d3bb8. Never fund these scripts.
-//! The wallet uses a two-leaf P2MR tree. The verifier also checks single-key P2TR fixtures.
+//! Compare a two-leaf P2MR tree with a single BIP340 leaf. The verifier also checks P2TR fixtures.
 //! There is no general script interpreter, relay check, chain scan or durable signing state.
 
 use crate::shrincsnet::{hash_to_sign, read_psbt, verify_secp256k1};
@@ -9,7 +9,7 @@ use bdk_wallet::bitcoin::{
     hashes::Hash,
     opcodes::all::OP_CHECKSIG,
     script::Builder,
-    secp256k1::{Secp256k1, XOnlyPublicKey},
+    secp256k1::{constants::SCHNORR_SIGNATURE_SIZE, Secp256k1, XOnlyPublicKey},
     sighash::TapSighashType,
     taproot::{ControlBlock, LeafVersion, TapLeafHash, TapNodeHash, TaprootMerkleBranch},
     Amount, Script, ScriptBuf, Transaction, TxOut, Weight, Witness, WitnessProgram, WitnessVersion,
@@ -74,9 +74,36 @@ impl Lock {
     }
 }
 
+/// A standalone BIP340 leaf in P2MR. There is no sibling or backup signing path.
+pub struct SecpLock(XOnlyPublicKey);
+
+impl SecpLock {
+    const CONTROL: [u8; 1] = [VERSION | 1];
+
+    fn script(&self) -> ScriptBuf {
+        Builder::new().push_x_only_key(&self.0).push_opcode(OP_CHECKSIG).into_script()
+    }
+
+    pub fn script_pubkey(&self) -> ScriptBuf {
+        p2mr(leaf(&self.script()).into())
+    }
+
+    pub fn budget(&self) -> Budget {
+        Budget::for_witness(SCHNORR_SIGNATURE_SIZE, &self.script(), &Self::CONTROL)
+    }
+}
+
 pub struct Budget {
     pub bytes: usize,
     pub weight: Weight,
+}
+
+impl Budget {
+    fn for_witness(bytes: usize, script: &Script, control: &[u8]) -> Self {
+        let witness = Witness::from_slice(&[&vec![0; bytes][..], script.as_bytes(), control]);
+        // BDK already counts the empty witness's item count.
+        Self { bytes, weight: Weight::from_wu(witness.size() as u64 - 1) }
+    }
 }
 
 /// Synthetic seeds only. After a restart derive the same locks with `Policy::StatelessOnly`.
@@ -91,6 +118,10 @@ impl OfflineSigner {
         Lock { everyday: self.0.new_packed_key(), backup: self.0.new_key() }
     }
 
+    pub fn new_secp_lock(&mut self) -> SecpLock {
+        SecpLock(self.0.new_secp256k1_key())
+    }
+
     pub fn restore_from_seed(&mut self) {
         self.0.restore_from_seed();
     }
@@ -101,9 +132,16 @@ impl OfflineSigner {
             Path::Shrincs => self.0.next_signature_size(&lock.backup)?,
         };
         let (script, control) = lock.reveal(path);
-        let witness = Witness::from_slice(&[vec![0; bytes], script.into_bytes(), control.to_vec()]);
-        // BDK already counts the empty witness's item count.
-        Ok(Budget { bytes, weight: Weight::from_wu(witness.size() as u64 - 1) })
+        Ok(Budget::for_witness(bytes, &script, &control))
+    }
+
+    /// Sign a single-input PSBT through the only leaf, using BIP340 and SIGHASH_DEFAULT.
+    pub fn sign_secp256k1(&self, lock: &SecpLock, psbt: &[u8]) -> Result<(Transaction, Amount), String> {
+        let (tx, prevouts) = read_psbt(psbt, &lock.script_pubkey(), DEFAULT)?;
+        let script = lock.script();
+        let hash = hash_to_sign(&tx, 0, &prevouts, leaf(&script), DEFAULT, 0)?;
+        let sig = self.0.sign_secp256k1(lock.0, hash).map_err(|e| format!("signer refused: {e:?}"))?;
+        finish(tx, &prevouts, sig.as_ref(), &script, &SecpLock::CONTROL)
     }
 
     /// Sign a single-input PSBT with SIGHASH_DEFAULT. Reject stale sizes before spending a leaf.
@@ -114,7 +152,7 @@ impl OfflineSigner {
         psbt: &[u8],
         expected: usize,
     ) -> Result<(Transaction, Amount), String> {
-        let (mut tx, prevouts) = read_psbt(psbt, &lock.script_pubkey(), DEFAULT)?;
+        let (tx, prevouts) = read_psbt(psbt, &lock.script_pubkey(), DEFAULT)?;
         let (script, control) = lock.reveal(path);
         let hash = hash_to_sign(&tx, 0, &prevouts, leaf(&script), DEFAULT, path.key_version())?;
         let sig = match path {
@@ -126,11 +164,21 @@ impl OfflineSigner {
             }
             Path::Shrincs => self.0.sign(&lock.backup, hash, expected).map_err(|e| format!("signer refused: {e:?}"))?,
         };
-        tx.input[0].witness = Witness::from_slice(&[sig, script.into_bytes(), control.to_vec()]);
-        check_input(&tx, 0, &prevouts)?;
-        let fee = check_transaction(&tx, &prevouts)?;
-        Ok((tx, fee))
+        finish(tx, &prevouts, &sig, &script, &control)
     }
+}
+
+fn finish(
+    mut tx: Transaction,
+    prevouts: &[TxOut],
+    signature: &[u8],
+    script: &Script,
+    control: &[u8],
+) -> Result<(Transaction, Amount), String> {
+    tx.input[0].witness = Witness::from_slice(&[signature, script.as_bytes(), control]);
+    check_input(&tx, 0, prevouts)?;
+    let fee = check_transaction(&tx, prevouts)?;
+    Ok((tx, fee))
 }
 
 /// Verify one bare-key CHECKSIG input. Refuse unknown keys even when the draft permits them.
@@ -171,7 +219,7 @@ pub fn check_input(tx: &Transaction, index: usize, prevouts: &[TxOut]) -> Result
         return Err("expected a direct key push and OP_CHECKSIG".into());
     }
     let (version, size) = match key.len() {
-        32 => (0, 64),
+        32 => (0, SCHNORR_SIGNATURE_SIZE),
         48 => {
             let indicator = *sig.first().ok_or("empty signature")?;
             let bytes = match indicator {

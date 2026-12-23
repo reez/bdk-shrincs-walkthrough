@@ -11,6 +11,67 @@ use bdk_wallet::template::Bip84;
 use bdk_wallet::{KeychainKind, TxOrdering, Update, Wallet};
 
 #[test]
+fn standalone_secp256k1_payment_before_and_after_recovery() {
+    let master = Xpriv::new_master(Network::Signet, &[1; 32]).unwrap();
+    let mut host = Wallet::create_single(Bip84(master, KeychainKind::External))
+        .network(Network::Signet)
+        .create_wallet_no_persist()
+        .unwrap();
+    let mut signer = OfflineSigner::new([23; 32], Policy::Stateful, 31);
+    let lock = signer.new_secp_lock();
+    let change = signer.new_secp_lock();
+    assert_ne!(lock.script_pubkey(), change.script_pubkey());
+    // The standalone output has no SHRINCS key, so neither depth nor counter state matters.
+    let mut restored = OfflineSigner::new([23; 32], Policy::StatelessOnly, 255);
+    let recovered = restored.new_secp_lock();
+    assert_eq!(recovered.script_pubkey(), lock.script_pubkey());
+    assert_eq!(restored.new_secp_lock().script_pubkey(), change.script_pubkey());
+    let other = OfflineSigner::new([24; 32], Policy::StatelessOnly, 31);
+    let budget = lock.budget();
+    assert_eq!((budget.bytes, budget.weight.to_wu()), (64, 102));
+    let pay = ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([4; 20]));
+    let amount = Amount::from_sat(60_000);
+    for available in [65_000, 100_000] {
+        let coin = TxOut { value: Amount::from_sat(available), script_pubkey: lock.script_pubkey() };
+        let mut builder = host.build_tx();
+        builder
+            .add_foreign_utxo(
+                OutPoint::new(Txid::from_byte_array([7; 32]), 0),
+                psbt::Input { witness_utxo: Some(coin.clone()), ..Default::default() },
+                budget.weight,
+            )
+            .unwrap()
+            .only_witness_utxo()
+            .manually_selected_only()
+            .ordering(TxOrdering::Untouched)
+            .add_recipient(pay.clone(), amount)
+            .drain_to(change.script_pubkey())
+            .fee_rate(FeeRate::from_sat_per_vb(4).unwrap());
+        let plan = builder.finish().unwrap();
+        let psbt = plan.serialize();
+        assert!(signer.sign_secp256k1(&change, &psbt).is_err());
+        assert!(other.sign_secp256k1(&lock, &psbt).is_err());
+        let (mut tx, fee) = signer.sign_secp256k1(&lock, &psbt).unwrap();
+        assert_eq!(restored.sign_secp256k1(&recovered, &psbt).unwrap().0, tx);
+        assert_eq!(tx.compute_txid(), plan.unsigned_tx.compute_txid());
+        assert_eq!(fee, plan.fee().unwrap());
+        assert_eq!((fee.to_sat(), tx.weight().to_wu(), tx.vsize()), (605, 605, 152));
+        assert_eq!(tx.output[0], TxOut { value: amount, script_pubkey: pay.clone() });
+        assert_eq!(tx.output[1].script_pubkey, change.script_pubkey());
+        let mut items = tx.input[0].witness.to_vec();
+        assert_eq!((items[0].len(), items[1].len(), items[2].as_slice()), (64, 34, &[0xc3][..]));
+        assert_eq!(tx.input[0].witness.size() as u64 - 1, budget.weight.to_wu());
+        println!("Standalone secp256k1, {available} sat input, 64 bytes, {} sat, {} vB", fee.to_sat(), tx.vsize());
+        for item in 0..3 {
+            items[item][0] ^= 1;
+            tx.input[0].witness = Witness::from_slice(&items);
+            assert!(check_input(&tx, 0, std::slice::from_ref(&coin)).is_err());
+            items[item][0] ^= 1;
+        }
+    }
+}
+
+#[test]
 fn payment_before_and_after_recovery() {
     let master = Xpriv::new_master(Network::Signet, &[1; 32]).unwrap();
     let mut host = Wallet::create_single(Bip84(master, KeychainKind::External))

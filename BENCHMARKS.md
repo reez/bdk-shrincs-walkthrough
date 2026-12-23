@@ -105,7 +105,7 @@ void hashstone_benchmark(void);
 ```
 
 Call `Task.detached { walkthrough_benchmark(255, true) }` once for the original run.
-For Hashstone signing alone, call `Task.detached { hashstone_benchmark() }`. Use a
+For both Hashstone signing comparisons, call `Task.detached { hashstone_benchmark() }`. Use a
 Release build, keep the app in front with Low Power Mode off and read the Xcode console.
 Let the phone cool between runs. Rebuild and relink after changing features.
 
@@ -143,8 +143,8 @@ checks build and verify transactions locally. They do not broadcast or check rel
 
 ## Hashstone
 
-Run the [single-input wallet tests](tests/hashstone.rs) and the prepared-key signing
-benchmark separately.
+Run the [single-input wallet tests](tests/hashstone.rs) and the [signing benchmarks](src/signer/benchmarks.rs)
+separately.
 
 ```bash
 cargo test --locked --test hashstone -- --nocapture
@@ -153,15 +153,22 @@ cargo run --release --locked --features benchmarks,sha2-011 --example benchmarks
 
 ### Wallet fees
 
-BDK 3.2.1 spends one synthetic 100,000 sat P2MR coin, pays 60,000 sats to P2WPKH
-and returns change to a fresh two-leaf P2MR output. The target is 4 sat/vB.
-The SHRINCS tree depth is 31. Each row uses default sighash.
+BDK 3.2.1 spends one synthetic 100,000 sat signet P2MR coin, pays 60,000 sats to
+P2WPKH and returns change to a fresh P2MR output of the same design. The target
+is 4 sat/vB. BDK prices the weight before rounding the displayed vsize.
+Each row uses default sighash. The two-leaf output uses a depth-31 SHRINCS backup.
 
-| Spend | Signature bytes | Weight (WU) | Fee (sats) | Fits a 65,000 sat coin? |
-| --- | ---: | ---: | ---: | --- |
-| P-521, before or after recovery | 132 | 739 | 739 | Yes |
-| First stateful SHRINCS | 548 | 1,139 | 1,139 | Yes |
-| Stateless SHRINCS after recovery | 5,777 | 6,368 | 6,368 | No |
+| Spend | Signature bytes | Weight (WU) | Size (vB) | Fee (sats) | Fits a 65,000 sat coin? |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Standalone secp256k1 | 64 | 605 | 152 | 605 | Yes |
+| P-521, before or after recovery | 132 | 739 | 185 | 739 | Yes |
+| First stateful SHRINCS | 548 | 1,139 | 285 | 1,139 | Yes |
+| Stateless SHRINCS after recovery | 5,777 | 6,368 | 1,592 | 6,368 | No |
+
+Standalone secp256k1 saves 134 WU here. Its signature is 68 bytes shorter, its
+script is 34 bytes shorter and its [BIP 360 control block](https://github.com/bitcoin/bips/blob/master/bip-0360.mediawiki)
+is one byte instead of 33. The single leaf has no SHRINCS fallback. Restoring
+the same seed and key order reproduces the spend without a depth or counter.
 
 For both 20,000 and 60,000 sat payments the original stateful spend pays
 1,425 sats for 285 vB. Losing the counter changes the replacement signature
@@ -186,3 +193,20 @@ and signature verification are outside the timer.
 
 The iPhone medians above describe the earlier implementation. There are no
 Hashstone phone measurements in this table yet.
+
+### Offline signer time per payment
+
+The same command also times the signer from serialized PSBT to checked transaction
+for the 100,000 sat example. It reuses the input and change keys, varies the
+outpoint per pair and alternates signing order. After 100 warmup pairs it reports
+the median of 500 samples per design.
+
+| Host | Standalone secp256k1 (ms) | P-521 with SHRINCS backup (ms) |
+| --- | ---: | ---: |
+| Apple M3 Pro, macOS 27.3, Rust 1.96.0 | 0.070834 | 1.948020 |
+
+The timer includes PSBT parsing, sighash calculation, signing, witness assembly
+and checking the final spend. P-521 also prepares the public point and verifies
+its own signature before the final spend check. The SHRINCS key stays unused.
+Key generation, BDK transaction construction and PSBT serialization happen
+outside the timer. These are local wallet costs, with no network or device I/O.
