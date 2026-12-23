@@ -5,8 +5,9 @@
 //!
 //! Schnorr signatures over the NIST curve P-521 (secp521r1), as
 //! [shrincsnet](https://shrincsnet.com)'s prototype node checks them in its ECC leaf: BIP-340
-//! carried over to P-521 with SHA-512 tagged hashes. There is no BIP draft for this. The scheme is
-//! that team's own choice, and this crate follows `doc/p2mr-pqc.md` and the reference signer
+//! carried over to P-521 with SHA-512 tagged hashes. Hashstone uses a separate, incompatible
+//! scheme in the `packed66` module. The original scheme follows SHRINCSnet's
+//! `doc/p2mr-pqc.md` and reference signer
 //! `test/functional/test_framework/crypto/p521.py` of `shrincsnet/bitcoin-dev` at commit `d8b7845`.
 //!
 //! * A public key is 66 bytes: the X coordinate of a point with an even Y coordinate.
@@ -19,6 +20,8 @@
 //! reference signer does, so that the same inputs give the same bytes.
 //!
 //! The curve arithmetic is the [`p521`] crate's. Everything else is here.
+
+pub mod packed66;
 
 use p521::elliptic_curve::bigint::{Encoding, NonZero, U1024, U576};
 use p521::elliptic_curve::point::{AffineCoordinates, DecompressPoint};

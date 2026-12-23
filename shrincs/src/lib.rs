@@ -7,7 +7,8 @@
 //! function by function from the Python reference implementation (`impl/shrincs.py`) of the
 //! `SHRINCS/shrincs-bip` repository at commit `bb0ed46019c936b6e8cecf79eb11321330a3daac`
 //! (2026-12-08). The specification is a draft and is expected to change; this port tracks that one
-//! commit only.
+//! commit by default. `Encoding::Bip363` opts into the shorter serialized leaf indexes of
+//! SHRINCS/bips at 19e39029f7 for the Hashstone experiment.
 //!
 //! ## What SHRINCS is, in one paragraph
 //!
@@ -157,12 +158,43 @@ impl LeafPosition {
     }
 }
 
+/// Only the serialized leaf index changes. Hash inputs still encode it in eight bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Encoding {
+    Original,
+    Bip363,
+}
+
+impl Encoding {
+    fn index_bits(self) -> usize {
+        match self {
+            Self::Original => FXMSS_INDEX_BITS,
+            Self::Bip363 => 32,
+        }
+    }
+
+    fn index_bytes(self, depth: u8) -> usize {
+        ceildiv((depth as usize).min(self.index_bits()), 8)
+    }
+
+    /// Length before any Bitcoin sighash byte.
+    pub fn stateful_size(self, depth: u8) -> usize {
+        1 + N + self.index_bytes(depth) + 2 + WOTS_C_CHAINS_SIZE + N * depth as usize
+    }
+
+    pub fn signature_size(self, structure: TreeStructure, state_ctr: Option<u64>) -> usize {
+        match shrincs_sf_leaf_select(structure, state_ctr) {
+            Some(leaf) => self.stateful_size(leaf.depth()),
+            None => SHRINCS_SL_SIGNATURE_SIZE,
+        }
+    }
+}
+
 /// The byte length of a stateful SHRINCS signature made with a leaf at `leaf_depth`:
 /// indicator (1) + randomizer (16) + leaf index (1 to 8) + counter (2) + 32 chains (512) +
 /// authentication path (16 per level).
 pub fn stateful_signature_size(leaf_depth: u8) -> usize {
-    let leaf_index_size = ceildiv((leaf_depth as usize).min(FXMSS_INDEX_BITS), 8);
-    1 + N + leaf_index_size + 2 + WOTS_C_CHAINS_SIZE + N * leaf_depth as usize
+    Encoding::Original.stateful_size(leaf_depth)
 }
 
 /// The byte length of the signature [`shrincs_sign`] will produce for a key with this structure
@@ -171,10 +203,7 @@ pub fn stateful_signature_size(leaf_depth: u8) -> usize {
 /// This is the number a wallet's fee estimator needs, and it depends on signer state, not only on
 /// the public key or the output script.
 pub fn signature_size(structure: TreeStructure, state_ctr: Option<u64>) -> usize {
-    match shrincs_sf_leaf_select(structure, state_ctr) {
-        Some(leaf) => stateful_signature_size(leaf.depth()),
-        None => SHRINCS_SL_SIGNATURE_SIZE,
-    }
+    Encoding::Original.signature_size(structure, state_ctr)
 }
 
 /// What a signature's indicator byte and length say about how it was made.
@@ -190,17 +219,22 @@ pub enum SignatureKind {
 /// Classifies a signature by its indicator byte and checks its length, without verifying it.
 /// Returns `None` if the bytes cannot be a well-formed SHRINCS signature.
 pub fn signature_kind(signature: &[u8]) -> Option<SignatureKind> {
+    signature_kind_encoded(signature, Encoding::Original)
+}
+
+/// Check the exact size and leaf index for this encoding, without verifying the signature.
+pub fn signature_kind_encoded(signature: &[u8], encoding: Encoding) -> Option<SignatureKind> {
     let (&indicator, _) = signature.split_first()?;
     if indicator == FXMSS_HEIGHT {
         return (signature.len() == SHRINCS_SL_SIGNATURE_SIZE).then_some(SignatureKind::Stateless);
     }
     let leaf_depth = FXMSS_HEIGHT - indicator;
-    if signature.len() != stateful_signature_size(leaf_depth) {
+    if signature.len() != encoding.stateful_size(leaf_depth) {
         return None;
     }
-    let leaf_index_size = ceildiv((leaf_depth as usize).min(FXMSS_INDEX_BITS), 8);
+    let leaf_index_size = encoding.index_bytes(leaf_depth);
     let index = be_uint(&signature[1 + N..1 + N + leaf_index_size]);
-    if (leaf_depth as usize) < FXMSS_INDEX_BITS && index >= (1u64 << leaf_depth) {
+    if (leaf_depth as usize) < encoding.index_bits() && index >= (1u64 << leaf_depth) {
         return None;
     }
     Some(SignatureKind::Stateful(LeafPosition { index, height: indicator }))
@@ -316,6 +350,18 @@ pub fn shrincs_sign(
     state_ctr: Option<u64>,
     opt_rand: Option<&[u8; 16]>,
 ) -> Result<Vec<u8>, Error> {
+    shrincs_sign_encoded(message, ctx, shrincs_seckey, state_ctr, opt_rand, Encoding::Original)
+}
+
+/// As `shrincs_sign`, with an explicit leaf index encoding. The same counter safety rules apply.
+pub fn shrincs_sign_encoded(
+    message: &[u8],
+    ctx: &[u8],
+    shrincs_seckey: &[u8; SHRINCS_SECRET_KEY_SIZE],
+    state_ctr: Option<u64>,
+    opt_rand: Option<&[u8; 16]>,
+    encoding: Encoding,
+) -> Result<Vec<u8>, Error> {
     let sk_seed = array16(&shrincs_seckey[0..16]);
     let sk_prf = array16(&shrincs_seckey[16..32]);
     let pk_seed_bytes = array16(&shrincs_seckey[32..48]);
@@ -324,6 +370,9 @@ pub fn shrincs_sign(
     let sf_root: Node = array16(&shrincs_seckey[66..82]);
 
     let structure = TreeStructure::from_bytes(sf_structure)?;
+    if structure.is_balanced() && structure.depth() as usize > encoding.index_bits() {
+        return Err(Error::InvalidFxmssStructure);
+    }
     if ctx.len() > SHRINCS_CTX_MAX_SIZE {
         return Err(Error::ContextTooLong);
     }
@@ -355,8 +404,7 @@ pub fn shrincs_sign(
         structure.depth(),
     )?;
 
-    // Encode the leaf index using the byte width of 2**min(leaf_depth, FXMSS_INDEX_BITS) - 1.
-    let leaf_index_size = ceildiv((leaf.depth() as usize).min(FXMSS_INDEX_BITS), 8);
+    let leaf_index_size = encoding.index_bytes(leaf.depth());
     let leaf_index_bytes = &leaf.index.to_be_bytes()[8 - leaf_index_size..];
 
     let mut signature = Vec::with_capacity(1 + N + leaf_index_size + fxmss_signature.len());
@@ -374,6 +422,17 @@ pub fn shrincs_sign(
 /// stateless path, any smaller value `b` is the height of the WOTS+C leaf of a stateful signature
 /// (depth `255 - b`), which also fixes the exact accepted length.
 pub fn shrincs_verify(message: &[u8], signature: &[u8], ctx: &[u8], shrincs_pubkey: &[u8]) -> bool {
+    shrincs_verify_encoded(message, signature, ctx, shrincs_pubkey, Encoding::Original)
+}
+
+/// Verify only the requested encoding. Never retry under a different set of rules.
+pub fn shrincs_verify_encoded(
+    message: &[u8],
+    signature: &[u8],
+    ctx: &[u8],
+    shrincs_pubkey: &[u8],
+    encoding: Encoding,
+) -> bool {
     if shrincs_pubkey.len() != SHRINCS_PUBLIC_KEY_SIZE {
         return false;
     }
@@ -386,45 +445,22 @@ pub fn shrincs_verify(message: &[u8], signature: &[u8], ctx: &[u8], shrincs_pubk
     let sf_root: Node = array16(&shrincs_pubkey[32..48]);
     let pk_seed = PkSeed::new(pk_seed_bytes);
 
-    let Some((&indicator, body)) = signature.split_first() else {
-        return false;
+    let leaf = match signature_kind_encoded(signature, encoding) {
+        None => return false,
+        Some(SignatureKind::Stateless) => {
+            return slh_dsa::slh_dsa_verify(&[&sf_root, message], &signature[1..], ctx, &pk_seed, &sl_root);
+        }
+        Some(SignatureKind::Stateful(leaf)) => leaf,
     };
-
-    // Stateless verification path.
-    if indicator == FXMSS_HEIGHT {
-        // Stateless signatures must be bound to the stateful keypair.
-        return slh_dsa::slh_dsa_verify(&[&sf_root, message], body, ctx, &pk_seed, &sl_root);
-    }
-
-    // Stateful verification path. The size bounds are the FXMSS bounds plus a variable header.
-    if signature.len() < SHRINCS_SF_SIGNATURE_SIZE_MIN || signature.len() > SHRINCS_SF_SIGNATURE_SIZE_MAX {
-        return false;
-    }
-
-    let r: Node = array16(&signature[1..17]);
-    let leaf_height = indicator;
-    let leaf_depth = (FXMSS_HEIGHT - leaf_height) as usize;
-    let leaf_index_size = ceildiv(leaf_depth.min(FXMSS_INDEX_BITS), 8);
-    let leaf_index = be_uint(&signature[17..17 + leaf_index_size]);
-
-    // At the index width or deeper, every encoded index fits and the bound would overflow.
-    if leaf_depth < FXMSS_INDEX_BITS && leaf_index >= (1u64 << leaf_depth) {
-        return false;
-    }
-
-    let fxmss_signature = &signature[17 + leaf_index_size..];
-
-    // The FXMSS part must be a WOTS+C signature plus leaf_depth merkle nodes.
-    if fxmss_signature.len() != 2 + WOTS_C_CHAINS_SIZE + leaf_depth * N {
-        return false;
-    }
+    let r = array16(&signature[1..17]);
+    let fxmss_signature = &signature[17 + encoding.index_bytes(leaf.depth())..];
 
     // Stateful signatures must be bound to the stateless keypair and context in the same manner
     // as the stateless component.
     let bound_message = slh_dsa::contextualize(ctx, &[&sl_root, message]);
 
-    let message_digest = h_msg_sf(&r, &pk_seed_bytes, &sf_root, leaf_height, leaf_index, &bound_message);
-    match fxmss::fxmss_pubkey_from_sig(leaf_index, leaf_height, fxmss_signature, &message_digest, &pk_seed) {
+    let message_digest = h_msg_sf(&r, &pk_seed_bytes, &sf_root, leaf.height, leaf.index, &bound_message);
+    match fxmss::fxmss_pubkey_from_sig(leaf.index, leaf.height, fxmss_signature, &message_digest, &pk_seed) {
         Some(root) => root == sf_root,
         None => false,
     }

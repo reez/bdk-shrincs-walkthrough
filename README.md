@@ -14,6 +14,47 @@ cargo run
 cargo test --workspace
 ```
 
+### Offline Hashstone experiment
+
+**Never fund these scripts.** The original walkthrough and SHRINCSnet use a 49-byte
+flagged SHRINCS key in a `0xc2` leaf. Under the [December 22 Hashstone draft](https://github.com/bitcoin-hashstone/bips/blob/621d3bb8e3ccf8643a1313177a997361cb538d52/bip-tapscript-c2.md#signature-check),
+that length means an unknown key type. A nonempty signature satisfies its check without
+SHRINCS verification. The Hashstone wallet refuses that script. Deployment is undecided.
+
+```bash
+cargo test --locked --test hashstone_vectors
+cargo test --locked --test hashstone -- --nocapture
+cargo run --release --locked --features benchmarks,sha2-011 --example benchmarks -- --hashstone
+```
+
+[The experiment](src/hashstone.rs) spends synthetic P2MR coins with two separate
+`0xc2` leaves. Each script pushes a bare key followed by `OP_CHECKSIG`. Key length
+selects the scheme. The signer uses default sighash with no trailing byte.
+
+| Path | Key | Sighash key version | Signature |
+| --- | ---: | ---: | ---: |
+| P-521 | 66 bytes | `0x04` | 132 bytes |
+| Stateful SHRINCS | 48 bytes | `0x03` | 548 to 4,615 bytes |
+| Stateless SHRINCS | 48 bytes | `0x03` | 5,777 bytes |
+
+[Hashstone P-521](https://github.com/bitcoin-hashstone/bips/blob/621d3bb8e3ccf8643a1313177a997361cb538d52/bip-p521-schnorr.md)
+encodes point parity in `packed66` and uses SHAKE256. SHRINCSnet's x-only SHA-512
+signatures have the same length but are incompatible. Hashstone uses the SHRINCS
+context `bitcoin/tapscript` and the [BIP 363 draft at 19e39029f7](https://github.com/SHRINCS/bips/blob/19e39029f73ff8a1b096ec67798d8d9675955406/bip-0363.md).
+The serialized leaf index stops growing at four bytes. The first difference from
+the original eight-byte limit occurs at leaf depth 33.
+
+[The vector tests](tests/hashstone_vectors.rs) cover all 23 P-521 cases and 53 selected
+transaction cases, including the unknown key above. They check single-key spends
+in P2TR and P2MR. The verifier also accepts 32-byte BIP340 keys. It does not run
+arbitrary scripts or evaluate relay policy. [Wallet tests](tests/hashstone.rs) cover
+payments, seed recovery and fee bumps with released BDK. Restore with the same
+tree depth and address order. After losing counters use stateless signing.
+See [fees and signing times](BENCHMARKS.md#hashstone).
+
+The remaining experiments keep their original rules. `cargo run` still follows
+the earlier flagged-key draft. The SHRINCSnet example is the only one that broadcasts.
+
 ### Reproduce the phone benchmarks
 
 [Benchmark instructions and measured medians](BENCHMARKS.md) cover prepared-key signing,
@@ -132,8 +173,10 @@ with the same errors. Its signature is always 132 bytes, so BDK can set the fee 
 The work mostly has to happen in this order, since each one builds on the one before it.
 
 1. The specs, which are all still drafts.
-   - SHRINCS is in [`shrincs-bip`](https://github.com/SHRINCS/shrincs-bip). The `0xC2` leaf version has moved
-     to [`CHECKSIGMUX`](https://github.com/pqc-workgroup/CHECKSIGMUX).
+   - [BIP 363](https://github.com/bitcoin/bips/pull/2407) specifies SHRINCS. The original
+     walkthrough uses an earlier [`shrincs-bip`](https://github.com/SHRINCS/shrincs-bip) revision.
+     [`CHECKSIGMUX`](https://github.com/pqc-workgroup/CHECKSIGMUX) and
+     [Hashstone](https://github.com/bitcoin-hashstone/bips/pull/4) propose different rules for `0xC2`.
    - [BIP-360](https://github.com/bitcoin/bips/blob/master/bip-0360.mediawiki) (P2MR) is in
      [`bips`](https://github.com/bitcoin/bips).
    - Key derivation has a [draft on HackMD](https://hackmd.io/OMxD8JjmSJ-8q6QueWbiDg), written for
@@ -141,10 +184,12 @@ The work mostly has to happen in this order, since each one builds on the one be
    - Descriptors and PSBT fields have an early
      [draft](https://github.com/joseairosa/bitcoin-p2mr-pq/tree/main/doc/p2mr-wallet), not reviewed yet.
      [nadonet](https://nadonet.sprovoost.nl) builds on it.
-   - The P-521 leaf has no draft that I know of. [shrincsnet](https://shrincsnet.com) made its own rules.
+   - Hashstone has a [P-521 Schnorr draft](https://github.com/bitcoin-hashstone/bips/blob/621d3bb8e3ccf8643a1313177a997361cb538d52/bip-p521-schnorr.md).
+     The [SHRINCSnet](https://shrincsnet.com) example keeps its original `0xC4` rules.
 2. [`rust-bitcoin`](https://github.com/rust-bitcoin/rust-bitcoin) needs P2MR, and types for the new PSBT
    fields (step 4). With [`CHECKSIGMUX`](https://github.com/pqc-workgroup/CHECKSIGMUX) it also needs a
-   signature hash that takes the key's flag byte.
+   signature hash that takes the key's flag byte. Hashstone also needs a configurable
+   `key_version`, selected by key length.
 3. [`rust-miniscript`](https://git.rust-bitcoin.org/rust-bitcoin/rust-miniscript/) needs these keys,
    `0xC2` leaves and P2MR in descriptors (step 1), and a finalizer that handles them (step 5). Its
    interpreter needs the same, because [`bdk_wallet`](https://github.com/bitcoindevkit/bdk_wallet) `3.2.1`
@@ -171,8 +216,8 @@ before it uses up a one-time key.
   these keys in taproot-style script leaves, so there's no SegWit v0 (`wpkh`/`wsh`) version.
 - The BDK wallet itself is an ordinary `wpkh` wallet. It never holds a SHRINCS coin, it's only there to
   build the payments and to have an address to pay.
-- Since these rules are experimental and not deployed on any Bitcoin node, I check spends with my own
-  verifier and assume the [BIP-341](https://github.com/bitcoin/bips/blob/master/bip-0341.mediawiki)
+- The original walkthrough checks spends with its own verifier and assumes the
+  [BIP-341](https://github.com/bitcoin/bips/blob/master/bip-0341.mediawiki)
   signature hash is unchanged. The demo follows the `0xC2` draft as it was at `ab78e53e`. Its successor,
   [`CHECKSIGMUX`](https://github.com/pqc-workgroup/CHECKSIGMUX), puts the key's flag byte into that hash
   and leaves the flags to other BIPs. `cargo run --example shrincsnet` makes its spends by shrincsnet's
@@ -183,7 +228,7 @@ before it uses up a one-time key.
   [spec commit `bb0ed460`](https://github.com/SHRINCS/shrincs-bip/tree/bb0ed460). It passes the reference
   vectors and verifies the sample proofs from Foundation's
   [shrincs-signer](https://github.com/Foundation-Devices/shrincs-signer) (commit `774ab615`).
-- The P-521 signatures are Schnorr, shrincsnet's own choice. That code is written for this demo too
+- The SHRINCSnet example uses its node's P-521 Schnorr scheme. That code is written for this demo too
   ([p521-schnorr/](p521-schnorr)), on the [`p521`](https://github.com/RustCrypto/elliptic-curves/tree/master/p521)
   crate's curve math, and passes the test vectors of shrincsnet's node (commit `d8b7845`).
 - A few smaller limits are noted in the code, like one coin per key in a payment, a watch list that
@@ -197,3 +242,5 @@ reference code that `shrincs/` is ported from are CC0-1.0 or MIT. The two sample
 vectors in `p521-schnorr/tests/vectors/shrincsnet/` and the hybrid and Hashcover vectors in
 `tests/vectors/shrincsnet/` are from shrincsnet's node, and the Hashcover vectors in
 `tests/vectors/hashcover/` are from Hashcover's, under the MIT license kept beside each set.
+The [Hashstone fixtures](tests/vectors/hashstone/) include MIT-licensed transaction
+vectors and BSD-2-Clause P-521 vectors.

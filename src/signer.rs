@@ -19,7 +19,7 @@ use bdk_wallet::bitcoin::secp256k1::{schnorr, Keypair, Message, Secp256k1, XOnly
 use p521_schnorr::SecretKey as P521SecretKey;
 use shrincs::hash::sha256;
 use shrincs::params::SHRINCS_CTX_MAX_SIZE;
-use shrincs::{shrincs_keygen, shrincs_sign, signature_size, TreeStructure};
+use shrincs::{shrincs_keygen, shrincs_sign_encoded, Encoding, TreeStructure};
 
 use crate::CONTEXT;
 
@@ -66,6 +66,7 @@ pub struct Signer {
     seed: [u8; 32],
     policy: Policy,
     tree: TreeStructure,
+    encoding: Encoding,
     /// The default SHRINCS context for keys made by `new_key`.
     context: &'static [u8],
     keys: Vec<Key>,
@@ -85,7 +86,24 @@ impl Signer {
     /// to reproduce the same public keys. Use StatelessOnly when counters have been lost.
     pub fn new_with_depth(seed: [u8; 32], policy: Policy, depth: u8) -> Self {
         let tree = TreeStructure::unbalanced(depth);
-        Signer { seed, policy, tree, context: CONTEXT, keys: Vec::new(), p521_keys: Vec::new(), secp_keys: Vec::new() }
+        Signer {
+            seed,
+            policy,
+            tree,
+            encoding: Encoding::Original,
+            context: CONTEXT,
+            keys: Vec::new(),
+            p521_keys: Vec::new(),
+            secp_keys: Vec::new(),
+        }
+    }
+
+    /// Use a separate key domain and the pinned BIP 363 encoding for Hashstone only.
+    pub(crate) fn hashstone(seed: [u8; 32], policy: Policy, depth: u8) -> Self {
+        let isolated = sha256(&[b"walkthrough/hashstone/offline/v1", &seed]);
+        let mut signer = Self::new_with_depth(isolated, policy, depth).with_context(crate::hashstone::CONTEXT);
+        signer.encoding = Encoding::Bip363;
+        signer
     }
 
     /// Sets the context for keys made by `new_key`, including those already made.
@@ -135,7 +153,7 @@ impl Signer {
     /// can ask about every coin it might spend before it picks any.
     pub fn next_signature_size(&self, public: &[u8; 48]) -> Result<usize, Refused> {
         let key = self.keys.iter().find(|key| key.public == *public).ok_or(Refused::UnknownKey)?;
-        Ok(signature_size(self.tree, self.usable(key)))
+        Ok(self.encoding.signature_size(self.tree, self.usable(key)))
     }
 
     /// How many small (stateful) signatures this key has left.
@@ -179,7 +197,8 @@ impl Signer {
         if let Some(used) = one_time_key {
             key.next_one_time_key = used.checked_add(1);
         }
-        let signature = shrincs_sign(&hash, context, &key.secret, one_time_key, None).expect("valid key and counter");
+        let signature = shrincs_sign_encoded(&hash, context, &key.secret, one_time_key, None, self.encoding)
+            .expect("valid key and counter");
         key.signed.insert((context, hash), signature.clone());
         Ok(signature)
     }
@@ -209,6 +228,19 @@ impl Signer {
         let public = secret.public_key();
         self.p521_keys.push((secret, public));
         public
+    }
+
+    pub(crate) fn new_packed_key(&mut self) -> [u8; 66] {
+        let index = (self.p521_keys.len() as u32).to_le_bytes();
+        let secret = P521SecretKey::from_seed(&sha256(&[&self.seed, &index, &[4]]));
+        let public = secret.prepare().packed_public_key();
+        self.p521_keys.push((secret, public));
+        public
+    }
+
+    pub(crate) fn sign_packed(&self, public: &[u8; 66], hash: &[u8; 32]) -> Result<[u8; 132], String> {
+        let (secret, _) = self.p521_keys.iter().find(|(_, key)| key == public).ok_or("unknown P-521 key")?;
+        secret.prepare().sign_packed(hash, &[0; 32]).ok_or_else(|| "P-521 signing failed".into())
     }
 
     /// Signs a 32-byte transaction hash with a P-521 key. Nothing is used up, and the same hash

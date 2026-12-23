@@ -16,7 +16,10 @@
 //!
 //! [`shrincsnet`] makes a coin with a P-521 leaf and a SHRINCS leaf, and spends it through each the
 //! way shrincsnet's node wants it. `examples/shrincsnet.rs` sends the spends there.
+//!
+//! `hashstone` uses a separate offline P2MR tree and the December 22 Hashstone drafts.
 
+pub mod hashstone;
 pub mod psbt;
 pub mod shrincsnet;
 pub mod signer;
@@ -28,7 +31,7 @@ pub mod with_bdk_tx;
 use bdk_wallet::bitcoin::{Amount, FeeRate, Psbt, ScriptBuf, Transaction, TxOut};
 use bdk_wallet::Wallet;
 
-/// The SHRINCS context string. The `0xC2` draft does not fix one. `bitcoin-tx` is the example in
+/// The original SHRINCS context string. The `ab78e53e` draft does not fix one. `bitcoin-tx` is the example in
 /// the SHRINCS specification and the value Foundation's experimental signer uses.
 pub const CONTEXT: &[u8] = b"bitcoin-tx";
 

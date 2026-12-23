@@ -1,10 +1,12 @@
 # Reproducing the wallet benchmarks
 
-These are the workloads behind [the iPhone thread](https://x.com/matthewramsden/status/2133980717767889232).
+The original workloads behind [the iPhone thread](https://x.com/matthewramsden/status/2133980717767889232)
+use SHRINCSnet's x-only P-521 signing scheme and synthetic address scripts.
+The [Hashstone run](#hashstone) below uses the December 22 draft.
 All keys and coins in these commands are synthetic. Everything runs offline after Cargo downloads
 the dependencies. Never fund the example scripts.
 
-## Signing and addresses
+## Original signing and addresses
 
 Use current stable Rust, the checked-in lockfile and a release build. Run both commands
 on the same machine with other heavy work stopped.
@@ -92,16 +94,18 @@ cargo rustc --locked --release --lib --target aarch64-apple-ios --crate-type sta
 ```
 
 Link `target/aarch64-apple-ios/release/libbdk_shrincs_walkthrough.a` in a local iOS
-app target with Security, SystemConfiguration and CoreFoundation. Add this declaration
+app target with Security, SystemConfiguration and CoreFoundation. Add these declarations
 to its Objective-C bridging header:
 
 ```c
 #include <stdbool.h>
 #include <stdint.h>
 void walkthrough_benchmark(uint8_t depth, bool full);
+void hashstone_benchmark(void);
 ```
 
-Call `Task.detached { walkthrough_benchmark(255, true) }` once from the app. Use a
+Call `Task.detached { walkthrough_benchmark(255, true) }` once for the original run.
+For Hashstone signing alone, call `Task.detached { hashstone_benchmark() }`. Use a
 Release build, keep the app in front with Low Power Mode off and read the Xcode console.
 Let the phone cool between runs. Rebuild and relink after changing features.
 
@@ -136,3 +140,49 @@ The last test repeats the 5 to 10 sat/vB bump for both 20,000 and 60,000 sat pay
 After losing signing state, keeping the previous weight gives 1.7985 sat/vB. Refreshing
 it before building the replacement gives 9.9969 sat/vB using rounded-up vsize. These
 checks build and verify transactions locally. They do not broadcast or check relay policy.
+
+## Hashstone
+
+Run the [single-input wallet tests](tests/hashstone.rs) and the prepared-key signing
+benchmark separately.
+
+```bash
+cargo test --locked --test hashstone -- --nocapture
+cargo run --release --locked --features benchmarks,sha2-011 --example benchmarks -- --hashstone
+```
+
+### Wallet fees
+
+BDK 3.2.1 spends one synthetic 100,000 sat P2MR coin, pays 60,000 sats to P2WPKH
+and returns change to a fresh two-leaf P2MR output. The target is 4 sat/vB.
+The SHRINCS tree depth is 31. Each row uses default sighash.
+
+| Spend | Signature bytes | Weight (WU) | Fee (sats) | Fits a 65,000 sat coin? |
+| --- | ---: | ---: | ---: | --- |
+| P-521, before or after recovery | 132 | 739 | 739 | Yes |
+| First stateful SHRINCS | 548 | 1,139 | 1,139 | Yes |
+| Stateless SHRINCS after recovery | 5,777 | 6,368 | 6,368 | No |
+
+For both 20,000 and 60,000 sat payments the original stateful spend pays
+1,425 sats for 285 vB. Losing the counter changes the replacement signature
+from the expected 564 bytes to 5,777. The signer refuses the original 548-byte
+declaration. Giving it the correct size after building still leaves the fee too low.
+
+| BDK replacement targeting 10 sat/vB | Fee (sats) | Size (vB) | Paid (sat/vB) |
+| --- | ---: | ---: | ---: |
+| Reuse the previous input weight | 2,860 | 1,592 | 1.7965 |
+| Refresh the input weight before building | 15,920 | 1,592 | 10.0000 |
+
+### Prepared P-521 signing
+
+The benchmark uses `packed66`, SHAKE256 and precomputed P-521 tables. It runs
+100 warmup pairs and 500 measured pairs with the original synthetic inputs.
+Each pair signs the same message with BIP340 and Hashstone P-521. Key preparation
+and signature verification are outside the timer.
+
+| Host | BIP340 median (ms) | Hashstone P-521 median (ms) | Difference (ms) |
+| --- | ---: | ---: | ---: |
+| Apple M3 Pro, macOS 27.3, Rust 1.96.0 | 0.012625 | 0.129875 | 0.117250 |
+
+The iPhone medians above describe the earlier implementation. There are no
+Hashstone phone measurements in this table yet.

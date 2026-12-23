@@ -25,7 +25,7 @@ fn median_ms(label: &str, mut samples: Vec<Duration>) -> f64 {
     ms
 }
 
-fn everyday_signing() {
+fn everyday_signing(hashstone: bool) {
     let mut taproot = Vec::new();
     let mut p521 = Vec::new();
     for n in 1..=600u32 {
@@ -39,7 +39,14 @@ fn everyday_signing() {
         let secret = p521_schnorr::SecretKey::from_seed(&seed);
         let prepared = secret.prepare();
         let bip340 = || timed(|| secp.sign_schnorr_no_aux_rand(black_box(&digest), &pair));
-        let tables = || timed(|| black_box(&prepared).sign(black_box(&msg), &[0; 32]));
+        let tables = || {
+            if hashstone {
+                (black_box(&prepared).packed_signing_time(black_box(&msg)), None)
+            } else {
+                let (elapsed, signature) = timed(|| black_box(&prepared).sign(black_box(&msg), &[0; 32]));
+                (elapsed, Some(signature))
+            }
+        };
         let ((a, sig), (b, other)) = if ((n - 1) / 100 + n) % 2 == 0 {
             let p = tables();
             (bip340(), p)
@@ -47,7 +54,9 @@ fn everyday_signing() {
             (bip340(), tables())
         };
         secp.verify_schnorr(&sig, &digest, &pair.x_only_public_key().0).unwrap();
-        assert!(p521_schnorr::verify(&secret.public_key(), &msg, &other));
+        if let Some(signature) = other {
+            assert!(p521_schnorr::verify(&secret.public_key(), &msg, &signature));
+        }
         if n > 100 {
             taproot.push(a);
             p521.push(b);
@@ -56,6 +65,19 @@ fn everyday_signing() {
     let base = median_ms("BIP340", taproot);
     let table = median_ms("P-521", p521);
     println!("P-521 minus BIP340: {:.6} ms", table - base);
+}
+
+/// Prepared-key comparison with the same inputs and sample counts as the original run.
+pub fn hashstone_signing() {
+    println!("Hashstone packed66, SHAKE256, P-521 tables");
+    everyday_signing(true);
+}
+
+/// Entry point for the standalone iOS signing comparison.
+#[cfg(target_os = "ios")]
+#[no_mangle]
+pub extern "C" fn hashstone_benchmark() {
+    hashstone_signing();
 }
 
 fn emergency_signature(depth: u8, stateless: bool, trial: u32) -> (Duration, Vec<u8>) {
@@ -146,7 +168,7 @@ fn addresses(seed: u8, depth: u8, backup: bool, count: u32, workers: u32) -> (Du
 pub fn run(depth: u8, full: bool) {
     let sha = if cfg!(feature = "sha2-011") { "0.11.1" } else { "0.10.9" };
     println!("SHRINCS depth {depth}, sha2 {sha}, P-521 tables, synthetic signet addresses");
-    everyday_signing();
+    everyday_signing(false);
     let mut first = Vec::new();
     let mut stateless = Vec::new();
     for trial in 0..=20 {

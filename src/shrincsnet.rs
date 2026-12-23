@@ -38,8 +38,8 @@
 //! Everything else is the same: the same tree of two leaves, BDK's same calls, and the same two
 //! halves.
 //!
-//! The P-521 leaf has no BIP draft. Its signature is shrincsnet's own choice, Schnorr over P-521,
-//! and the `p521-schnorr` crate beside this one makes and checks it.
+//! The `p521-schnorr` crate makes and checks SHRINCSnet's own signatures for the `0xC4` leaf.
+//! Hashstone uses a different Schnorr scheme in a `0xC2` leaf.
 //!
 //! The `0xC2` leaf script is the one `cargo run` uses. Around it, four things differ from
 //! [`crate::wallet`]: the output is P2MR (`OP_2 <Merkle root>`, no key) and not P2TR with an
@@ -729,7 +729,7 @@ fn check_p521_leaf(
     Ok(())
 }
 
-fn verify_secp256k1(index: usize, secp_key: &[u8], bytes: &[u8], hash: [u8; 32]) -> Result<(), String> {
+pub(crate) fn verify_secp256k1(index: usize, secp_key: &[u8], bytes: &[u8], hash: [u8; 32]) -> Result<(), String> {
     let public = XOnlyPublicKey::from_slice(secp_key).map_err(|e| e.to_string())?;
     let signature = schnorr::Signature::from_slice(bytes).map_err(|e| e.to_string())?;
     Secp256k1::verification_only()
